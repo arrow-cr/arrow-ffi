@@ -1,0 +1,20 @@
+name: arrow-ffi
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Zero-copy Apache Arrow C Data Interface and C Stream Interface FFI bindings
+  (`Arrow::ArrowCABI`, `Arrow::CDataInterface`) for Crystal.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT
