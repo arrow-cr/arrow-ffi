@@ -1,5 +1,31 @@
 require "./spec_helper"
 
+private class UnsupportedExportTestArray < Arrow::ColumnArray
+  getter length : Int32
+
+  def initialize(@length : Int32)
+  end
+
+  def data_type : Arrow::DataType
+    Arrow::DataType.int64
+  end
+
+  def validity : Arrow::ValidityBitmap?
+    nil
+  end
+
+  def slice(offset : Int32, len : Int32) : self
+    self.class.new(len)
+  end
+
+  def retain : self
+    self
+  end
+
+  def release : Nil
+  end
+end
+
 describe Arrow::CDataInterface do
   it "exports zero-copy ArrowSchema & ArrowArray and roundtrips all core types with zero leaks" do
     with_checked_pool do |pool|
@@ -159,14 +185,14 @@ describe Arrow::CDataInterface do
 
   it "prevents pin leaks when export_batch fails mid-way and supports release_all_pins" do
     with_checked_pool do |pool|
-      # Failed export_batch: valid column followed by unsupported ConstantArray
+      # Failed export_batch: valid column followed by unsupported custom ColumnArray
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
-        Arrow::Field.new("const_col", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("bad_col", Arrow::DataType.int64, nullable: false),
       ])
       ids = Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)
-      const_col = Arrow::ConstantArray.new(Arrow::Int64Array.from_values([99_i64], pool: pool), 2)
-      batch = Arrow::RecordBatch.new(schema, [ids, const_col] of Arrow::ColumnArray)
+      bad_col = UnsupportedExportTestArray.new(2)
+      batch = Arrow::RecordBatch.new(schema, [ids, bad_col] of Arrow::ColumnArray)
 
       expect_raises(Arrow::UnsupportedError) do
         Arrow::CDataInterface.export_batch(batch, pool)
@@ -456,6 +482,638 @@ describe Arrow::CDataInterface do
         bin_sizes_ptr[idx].should eq(sz)
       end
       Arrow::CDataInterface.release_array(pointerof(c_bin))
+      Arrow::CDataInterface.live_export_pins.should eq(0)
+    end
+  end
+
+  it "materializes ConstantArray cleanly on export_array, export_batch, and export_stream with zero leaks" do
+    with_checked_pool do |pool|
+      # Single ConstantArray via export_array (pool inferred automatically!)
+      const_i64 = Arrow::ConstantArray.new(Arrow::Int64Array.from_values([42_i64], pool: pool), 4)
+      c_const = Arrow::CDataInterface.export_array(const_i64)
+      const_i64.release
+      imp_const = Arrow::CDataInterface.import_array(pointerof(c_const), Arrow::DataType.int64, pool)
+      imp_const.as(Arrow::Int64Array).to_a.should eq([42_i64, 42_i64, 42_i64, 42_i64])
+      Arrow::CDataInterface.release_array(pointerof(c_const))
+      imp_const.release
+
+      # Batch & stream containing non-null and null ConstantArrays (primitive + Utf8View)
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("const_str", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("const_null", Arrow::DataType.int64, nullable: true),
+      ])
+      b = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+        Arrow::ConstantArray.new(Arrow::Utf8ViewArray.from_values(["long-constant-string-payload"], pool: pool), 3),
+        Arrow::ConstantArray.new(Arrow::Int64Array.from_nullable([nil], pool: pool), 3),
+      ] of Arrow::ColumnArray)
+
+      c_schema, c_array = Arrow::CDataInterface.export_batch(b, pool)
+      imp_b = Arrow::CDataInterface.import_batch(pointerof(c_schema), pointerof(c_array), pool)
+      imp_b["id"].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64, 3_i64])
+      imp_b["const_str"].as(Arrow::Utf8ViewArray).to_a.should eq(
+        ["long-constant-string-payload", "long-constant-string-payload", "long-constant-string-payload"]
+      )
+      imp_b["const_null"].as(Arrow::Int64Array).to_a.should eq([nil, nil, nil])
+      Arrow::CDataInterface.release_array(pointerof(c_array))
+      Arrow::CDataInterface.release_schema(pointerof(c_schema))
+      imp_b.release
+
+      # Stream export with ConstantArray
+      c_stream = Arrow::CDataInterface.export_stream(schema, [b], pool)
+      b.release
+      s_schema, s_batches = Arrow::CDataInterface.import_stream(pointerof(c_stream), pool)
+      s_schema.should eq(schema)
+      s_batches.size.should eq(1)
+      s_batches[0]["const_str"].as(Arrow::Utf8ViewArray).to_a.should eq(
+        ["long-constant-string-payload", "long-constant-string-payload", "long-constant-string-payload"]
+      )
+      s_batches[0]["const_null"].as(Arrow::Int64Array).to_a.should eq([nil, nil, nil])
+      Arrow::CDataInterface.release_stream(pointerof(c_stream))
+      s_batches.each(&.release)
+      Arrow::CDataInterface.live_export_pins.should eq(0)
+    end
+  end
+
+  it "safely imports Dictionary arrays with Int8, UInt8, Int16, UInt16, UInt32, Int64, UInt64 keys and validates range" do
+    with_checked_pool do |pool|
+      dict_vals = Arrow::Utf8ViewArray.from_values(["red", "green", "blue-long-dictionary-string"], pool: pool)
+      c_dict_vals = Arrow::CDataInterface.export_array(dict_vals)
+      dict_vals.release
+
+      # Helper to import a Dictionary C array with an exact-width key buffer
+      # Int8 keys (4 bytes total — no 4x heap buffer over-read!)
+      i8_keys = StaticArray[2_i8, 0_i8, 1_i8, 2_i8]
+      valid_byte = StaticArray[0b0000_1101_u8] # index 1 is null
+      bufs_i8 = StaticArray[valid_byte.to_unsafe.as(Void*), i8_keys.to_unsafe.as(Void*)]
+      c_i8 = Arrow::ArrowCABI::ArrowArray.new
+      c_i8.length = 4_i64
+      c_i8.null_count = 1_i64
+      c_i8.offset = 0_i64
+      c_i8.n_buffers = 2_i64
+      c_i8.buffers = bufs_i8.to_unsafe
+      c_i8.dictionary = pointerof(c_dict_vals)
+
+      imp_i8 = Arrow::CDataInterface.import_array(
+        pointerof(c_i8),
+        Arrow::DataType.dictionary(Arrow::DataType.int8, Arrow::DataType.utf8_view),
+        pool
+      ).as(Arrow::DictionaryArray)
+      imp_i8.data_type.should eq(Arrow::DataType.dictionary(Arrow::DataType.int32, Arrow::DataType.utf8_view))
+      (0...4).map { |i| imp_i8.value_string_at?(i) }.should eq(["blue-long-dictionary-string", nil, "green", "blue-long-dictionary-string"])
+      imp_i8.release
+
+      # UInt8 keys with offset=1
+      u8_keys = StaticArray[99_u8, 1_u8, 2_u8, 0_u8]
+      bufs_u8 = StaticArray[Pointer(Void).null, u8_keys.to_unsafe.as(Void*)]
+      c_u8 = Arrow::ArrowCABI::ArrowArray.new
+      c_u8.length = 3_i64
+      c_u8.null_count = 0_i64
+      c_u8.offset = 1_i64
+      c_u8.n_buffers = 2_i64
+      c_u8.buffers = bufs_u8.to_unsafe
+      c_u8.dictionary = pointerof(c_dict_vals)
+      imp_u8 = Arrow::CDataInterface.import_array(
+        pointerof(c_u8),
+        Arrow::DataType.dictionary(Arrow::DataType.uint8, Arrow::DataType.utf8_view),
+        pool
+      ).as(Arrow::DictionaryArray)
+      (0...3).map { |i| imp_u8.value_string_at?(i) }.should eq(["green", "blue-long-dictionary-string", "red"])
+      imp_u8.release
+
+      # Int16 keys
+      i16_keys = StaticArray[0_i16, 2_i16]
+      bufs_i16 = StaticArray[Pointer(Void).null, i16_keys.to_unsafe.as(Void*)]
+      c_i16 = Arrow::ArrowCABI::ArrowArray.new
+      c_i16.length = 2_i64
+      c_i16.null_count = 0_i64
+      c_i16.n_buffers = 2_i64
+      c_i16.buffers = bufs_i16.to_unsafe
+      c_i16.dictionary = pointerof(c_dict_vals)
+      imp_i16 = Arrow::CDataInterface.import_array(
+        pointerof(c_i16),
+        Arrow::DataType.dictionary(Arrow::DataType.int16, Arrow::DataType.utf8_view),
+        pool
+      ).as(Arrow::DictionaryArray)
+      (0...2).map { |i| imp_i16.value_string_at?(i) }.should eq(["red", "blue-long-dictionary-string"])
+      imp_i16.release
+
+      # UInt16 keys
+      u16_keys = StaticArray[1_u16, 0_u16]
+      bufs_u16 = StaticArray[Pointer(Void).null, u16_keys.to_unsafe.as(Void*)]
+      c_u16 = Arrow::ArrowCABI::ArrowArray.new
+      c_u16.length = 2_i64
+      c_u16.null_count = 0_i64
+      c_u16.n_buffers = 2_i64
+      c_u16.buffers = bufs_u16.to_unsafe
+      c_u16.dictionary = pointerof(c_dict_vals)
+      imp_u16 = Arrow::CDataInterface.import_array(
+        pointerof(c_u16),
+        Arrow::DataType.dictionary(Arrow::DataType.uint16, Arrow::DataType.utf8_view),
+        pool
+      ).as(Arrow::DictionaryArray)
+      (0...2).map { |i| imp_u16.value_string_at?(i) }.should eq(["green", "red"])
+      imp_u16.release
+
+      # Int64 keys with garbage value in null slot (allowed!) vs out-of-range valid slot (CastError!)
+      i64_keys = StaticArray[1_i64, Int64::MAX, 0_i64]
+      valid_i64 = StaticArray[0b0000_0101_u8] # index 1 is null
+      bufs_i64 = StaticArray[valid_i64.to_unsafe.as(Void*), i64_keys.to_unsafe.as(Void*)]
+      c_i64 = Arrow::ArrowCABI::ArrowArray.new
+      c_i64.length = 3_i64
+      c_i64.null_count = 1_i64
+      c_i64.n_buffers = 2_i64
+      c_i64.buffers = bufs_i64.to_unsafe
+      c_i64.dictionary = pointerof(c_dict_vals)
+      imp_i64 = Arrow::CDataInterface.import_array(
+        pointerof(c_i64),
+        Arrow::DataType.dictionary(Arrow::DataType.int64, Arrow::DataType.utf8_view),
+        pool
+      ).as(Arrow::DictionaryArray)
+      (0...3).map { |i| imp_i64.value_string_at?(i) }.should eq(["green", nil, "red"])
+      imp_i64.release
+
+      # Out-of-range UInt32 / Int64 / UInt64 valid key raises CastError with zero leaks
+      bad_u32 = StaticArray[UInt32::MAX]
+      bufs_bad_u32 = StaticArray[Pointer(Void).null, bad_u32.to_unsafe.as(Void*)]
+      c_bad_u32 = Arrow::ArrowCABI::ArrowArray.new
+      c_bad_u32.length = 1_i64
+      c_bad_u32.null_count = 0_i64
+      c_bad_u32.n_buffers = 2_i64
+      c_bad_u32.buffers = bufs_bad_u32.to_unsafe
+      c_bad_u32.dictionary = pointerof(c_dict_vals)
+      expect_raises(Arrow::CastError) do
+        Arrow::CDataInterface.import_array(
+          pointerof(c_bad_u32),
+          Arrow::DataType.dictionary(Arrow::DataType.uint32, Arrow::DataType.utf8_view),
+          pool
+        )
+      end
+
+      bad_u64 = StaticArray[UInt64::MAX]
+      bufs_bad_u64 = StaticArray[Pointer(Void).null, bad_u64.to_unsafe.as(Void*)]
+      c_bad_u64 = Arrow::ArrowCABI::ArrowArray.new
+      c_bad_u64.length = 1_i64
+      c_bad_u64.null_count = 0_i64
+      c_bad_u64.n_buffers = 2_i64
+      c_bad_u64.buffers = bufs_bad_u64.to_unsafe
+      c_bad_u64.dictionary = pointerof(c_dict_vals)
+      expect_raises(Arrow::CastError) do
+        Arrow::CDataInterface.import_array(
+          pointerof(c_bad_u64),
+          Arrow::DataType.dictionary(Arrow::DataType.uint64, Arrow::DataType.utf8_view),
+          pool
+        )
+      end
+
+      # Batch import with Int8 dictionary column normalizes RecordBatch schema to Int32 index type
+      batch_schema = Arrow::Schema.new([
+        Arrow::Field.new("color", Arrow::DataType.dictionary(Arrow::DataType.int8, Arrow::DataType.utf8_view), nullable: true),
+      ])
+      c_batch_schema = Arrow::CDataInterface.export_schema(batch_schema)
+      child_ptrs = StaticArray[pointerof(c_i8)]
+      batch_bufs = StaticArray[Pointer(Void).null]
+      c_batch = Arrow::ArrowCABI::ArrowArray.new
+      c_batch.length = 4_i64
+      c_batch.null_count = 0_i64
+      c_batch.n_buffers = 1_i64
+      c_batch.buffers = batch_bufs.to_unsafe
+      c_batch.n_children = 1_i64
+      c_batch.children = child_ptrs.to_unsafe
+
+      imp_batch = Arrow::CDataInterface.import_batch(pointerof(c_batch_schema), pointerof(c_batch), pool)
+      imp_batch.schema[0].data_type.should eq(Arrow::DataType.dictionary(Arrow::DataType.int32, Arrow::DataType.utf8_view))
+      imp_col = imp_batch["color"].as(Arrow::DictionaryArray)
+      (0...4).map { |i| imp_col.value_string_at?(i) }.should eq(["blue-long-dictionary-string", nil, "green", "blue-long-dictionary-string"])
+      imp_batch.release
+
+      Arrow::CDataInterface.release_schema(pointerof(c_batch_schema))
+      Arrow::CDataInterface.release_array(pointerof(c_dict_vals))
+      Arrow::CDataInterface.live_export_pins.should eq(0)
+    end
+  end
+
+  it "imports standard Arrow Utf8 ('u'), LargeUtf8 ('U'), Binary ('z'), and LargeBinary ('Z') formats" do
+    Arrow::CDataInterface.data_type_from_format("u").should eq(Arrow::DataType.utf8_view)
+    Arrow::CDataInterface.data_type_from_format("U").should eq(Arrow::DataType.utf8_view)
+    Arrow::CDataInterface.data_type_from_format("z").should eq(Arrow::DataType.binary_view)
+    Arrow::CDataInterface.data_type_from_format("Z").should eq(Arrow::DataType.binary_view)
+
+    # Multi-byte UTF-8 malformed format string must not raise IndexError
+    expect_raises(Arrow::UnsupportedError) do
+      Arrow::CDataInterface.data_type_from_format("ts\u00e9:UTC")
+    end
+
+    with_checked_pool do |pool|
+      # Utf8 ("u"): ["hi", nil, "a-very-long-utf8-string", ""]
+      u_data = "hia-very-long-utf8-string".to_slice
+      u_offsets = StaticArray[0_i32, 2_i32, 2_i32, 25_i32, 25_i32]
+      u_valid = StaticArray[0b0000_1101_u8]
+      u_bufs = StaticArray[u_valid.to_unsafe.as(Void*), u_offsets.to_unsafe.as(Void*), u_data.to_unsafe.as(Void*)]
+      c_u_arr = Arrow::ArrowCABI::ArrowArray.new
+      c_u_arr.length = 4_i64
+      c_u_arr.null_count = 1_i64
+      c_u_arr.n_buffers = 3_i64
+      c_u_arr.buffers = u_bufs.to_unsafe
+
+      fmt_u = "u"
+      name_u = "s32"
+      c_u_sch = Arrow::ArrowCABI::ArrowSchema.new
+      c_u_sch.format = fmt_u.to_unsafe.as(LibC::Char*)
+      c_u_sch.name = name_u.to_unsafe.as(LibC::Char*)
+      c_u_sch.flags = Arrow::ArrowCABI::ARROW_FLAG_NULLABLE
+
+      imp_u = Arrow::CDataInterface.import_array(pointerof(c_u_arr), pointerof(c_u_sch), pool).as(Arrow::Utf8ViewArray)
+      imp_u.to_a.should eq(["hi", nil, "a-very-long-utf8-string", ""])
+      imp_u.release
+
+      # LargeUtf8 ("U") with offset=1, len=3: [nil, "a-very-long-utf8-string", ""]
+      lu_offsets = StaticArray[0_i64, 2_i64, 2_i64, 25_i64, 25_i64]
+      lu_bufs = StaticArray[u_valid.to_unsafe.as(Void*), lu_offsets.to_unsafe.as(Void*), u_data.to_unsafe.as(Void*)]
+      c_lu_arr = Arrow::ArrowCABI::ArrowArray.new
+      c_lu_arr.length = 3_i64
+      c_lu_arr.null_count = 1_i64
+      c_lu_arr.offset = 1_i64
+      c_lu_arr.n_buffers = 3_i64
+      c_lu_arr.buffers = lu_bufs.to_unsafe
+
+      fmt_lu = "U"
+      name_lu = "s64"
+      c_lu_sch = Arrow::ArrowCABI::ArrowSchema.new
+      c_lu_sch.format = fmt_lu.to_unsafe.as(LibC::Char*)
+      c_lu_sch.name = name_lu.to_unsafe.as(LibC::Char*)
+      c_lu_sch.flags = Arrow::ArrowCABI::ARROW_FLAG_NULLABLE
+
+      imp_lu = Arrow::CDataInterface.import_array(pointerof(c_lu_arr), pointerof(c_lu_sch), pool).as(Arrow::Utf8ViewArray)
+      imp_lu.to_a.should eq([nil, "a-very-long-utf8-string", ""])
+      imp_lu.release
+
+      # Binary ("z") and LargeBinary ("Z") inside a RecordBatch via import_batch
+      z_data = Bytes[0x00, 0x01, 0x02, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C]
+      z_offsets = StaticArray[0_i32, 3_i32, 3_i32, 16_i32]
+      lz_offsets = StaticArray[0_i64, 3_i64, 3_i64, 16_i64]
+      z_valid = StaticArray[0b0000_0101_u8]
+      z_bufs = StaticArray[z_valid.to_unsafe.as(Void*), z_offsets.to_unsafe.as(Void*), z_data.to_unsafe.as(Void*)]
+      lz_bufs = StaticArray[z_valid.to_unsafe.as(Void*), lz_offsets.to_unsafe.as(Void*), z_data.to_unsafe.as(Void*)]
+
+      c_z_arr = Arrow::ArrowCABI::ArrowArray.new
+      c_z_arr.length = 3_i64
+      c_z_arr.null_count = 1_i64
+      c_z_arr.n_buffers = 3_i64
+      c_z_arr.buffers = z_bufs.to_unsafe
+
+      c_lz_arr = Arrow::ArrowCABI::ArrowArray.new
+      c_lz_arr.length = 3_i64
+      c_lz_arr.null_count = 1_i64
+      c_lz_arr.n_buffers = 3_i64
+      c_lz_arr.buffers = lz_bufs.to_unsafe
+
+      fmt_z = "z"
+      name_z = "b32"
+      c_z_sch = Arrow::ArrowCABI::ArrowSchema.new
+      c_z_sch.format = fmt_z.to_unsafe.as(LibC::Char*)
+      c_z_sch.name = name_z.to_unsafe.as(LibC::Char*)
+      c_z_sch.flags = Arrow::ArrowCABI::ARROW_FLAG_NULLABLE
+
+      fmt_lz = "Z"
+      name_lz = "b64"
+      c_lz_sch = Arrow::ArrowCABI::ArrowSchema.new
+      c_lz_sch.format = fmt_lz.to_unsafe.as(LibC::Char*)
+      c_lz_sch.name = name_lz.to_unsafe.as(LibC::Char*)
+      c_lz_sch.flags = Arrow::ArrowCABI::ARROW_FLAG_NULLABLE
+
+      fmt_struct = "+s"
+      name_root = ""
+      sch_children = StaticArray[pointerof(c_z_sch), pointerof(c_lz_sch)]
+      c_root_sch = Arrow::ArrowCABI::ArrowSchema.new
+      c_root_sch.format = fmt_struct.to_unsafe.as(LibC::Char*)
+      c_root_sch.name = name_root.to_unsafe.as(LibC::Char*)
+      c_root_sch.n_children = 2_i64
+      c_root_sch.children = sch_children.to_unsafe
+
+      arr_children = StaticArray[pointerof(c_z_arr), pointerof(c_lz_arr)]
+      root_bufs = StaticArray[Pointer(Void).null]
+      c_root_arr = Arrow::ArrowCABI::ArrowArray.new
+      c_root_arr.length = 3_i64
+      c_root_arr.null_count = 0_i64
+      c_root_arr.n_buffers = 1_i64
+      c_root_arr.buffers = root_bufs.to_unsafe
+      c_root_arr.n_children = 2_i64
+      c_root_arr.children = arr_children.to_unsafe
+
+      imp_bin_batch = Arrow::CDataInterface.import_batch(pointerof(c_root_sch), pointerof(c_root_arr), pool)
+      expected_bins = [Bytes[0x00, 0x01, 0x02], nil, z_data[3..]]
+      imp_bin_batch["b32"].as(Arrow::BinaryViewArray).to_a.should eq(expected_bins)
+      imp_bin_batch["b64"].as(Arrow::BinaryViewArray).to_a.should eq(expected_bins)
+      imp_bin_batch.release
+
+      # Invalid decreasing offsets rejected with SchemaError
+      bad_offsets = StaticArray[0_i32, 5_i32, 2_i32]
+      bad_bufs = StaticArray[Pointer(Void).null, bad_offsets.to_unsafe.as(Void*), u_data.to_unsafe.as(Void*)]
+      c_bad_u = Arrow::ArrowCABI::ArrowArray.new
+      c_bad_u.length = 2_i64
+      c_bad_u.null_count = 0_i64
+      c_bad_u.n_buffers = 3_i64
+      c_bad_u.buffers = bad_bufs.to_unsafe
+      expect_raises(Arrow::SchemaError) do
+        Arrow::CDataInterface.import_array(pointerof(c_bad_u), pointerof(c_u_sch), pool)
+      end
+    end
+  end
+
+  it "honors top-level offset > 0 in import_batch_with_schema and validates child lengths" do
+    with_checked_pool do |pool|
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: true),
+      ])
+      ids = Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64, 50_i64], pool: pool)
+      notes = Arrow::Utf8ViewArray.from_nullable(["a", "b", "c-long-string-entry", nil, "e"], pool: pool)
+      c_ids = Arrow::CDataInterface.export_array(ids)
+      c_notes = Arrow::CDataInterface.export_array(notes)
+      ids.release
+      notes.release
+
+      children = StaticArray[pointerof(c_ids), pointerof(c_notes)]
+      root_bufs = StaticArray[Pointer(Void).null]
+      c_batch = Arrow::ArrowCABI::ArrowArray.new
+      c_batch.length = 3_i64
+      c_batch.offset = 1_i64
+      c_batch.null_count = 0_i64
+      c_batch.n_buffers = 1_i64
+      c_batch.buffers = root_bufs.to_unsafe
+      c_batch.n_children = 2_i64
+      c_batch.children = children.to_unsafe
+
+      imp = Arrow::CDataInterface.import_batch_with_schema(schema, pointerof(c_batch), pool)
+      imp.row_count.should eq(3)
+      imp["id"].as(Arrow::Int64Array).to_a.should eq([20_i64, 30_i64, 40_i64])
+      imp["note"].as(Arrow::Utf8ViewArray).to_a.should eq(["b", "c-long-string-entry", nil])
+      imp.release
+
+      # Offset + length exceeding child length raises SchemaError with zero leaks
+      c_batch.offset = 4_i64
+      c_batch.length = 3_i64
+      expect_raises(Arrow::SchemaError) do
+        Arrow::CDataInterface.import_batch_with_schema(schema, pointerof(c_batch), pool)
+      end
+
+      # Null children pointer when n_cols > 0 raises SchemaError
+      c_batch.offset = 0_i64
+      c_batch.length = 1_i64
+      c_batch.children = Pointer(Arrow::ArrowCABI::ArrowArray*).null
+      expect_raises(Arrow::SchemaError) do
+        Arrow::CDataInterface.import_batch_with_schema(schema, pointerof(c_batch), pool)
+      end
+
+      Arrow::CDataInterface.release_array(pointerof(c_ids))
+      Arrow::CDataInterface.release_array(pointerof(c_notes))
+      Arrow::CDataInterface.live_export_pins.should eq(0)
+    end
+  end
+
+  it "validates Utf8View and BinaryView buffers, view lengths, buffer indices, and offsets" do
+    with_checked_pool do |pool|
+      # 1. Negative view length
+      neg_len_view = StaticArray[Arrow::StringView.new(-1, 0_u32, 0, 0)]
+      sizes0 = StaticArray[0_i64]
+      bufs1 = StaticArray[Pointer(Void).null, neg_len_view.to_unsafe.as(Void*), sizes0.to_unsafe.as(Void*)]
+      c1 = Arrow::ArrowCABI::ArrowArray.new
+      c1.length = 1_i64
+      c1.n_buffers = 3_i64
+      c1.buffers = bufs1.to_unsafe
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c1), Arrow::DataType.utf8_view, pool) }
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c1), Arrow::DataType.binary_view, pool) }
+
+      # 2. Null views buffer when len > 0
+      bufs_null_v = StaticArray[Pointer(Void).null, Pointer(Void).null, sizes0.to_unsafe.as(Void*)]
+      c2 = Arrow::ArrowCABI::ArrowArray.new
+      c2.length = 1_i64
+      c2.n_buffers = 3_i64
+      c2.buffers = bufs_null_v.to_unsafe
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c2), Arrow::DataType.utf8_view, pool) }
+
+      # 3. Negative buffer_offset on outline view
+      data_bytes = Bytes.new(32, 'x'.ord.to_u8)
+      sizes1 = StaticArray[32_i64]
+      neg_off_view = StaticArray[Arrow::StringView.new(16, 0x7878_7878_u32, 0, -4)]
+      bufs3 = StaticArray[Pointer(Void).null, neg_off_view.to_unsafe.as(Void*), data_bytes.to_unsafe.as(Void*), sizes1.to_unsafe.as(Void*)]
+      c3 = Arrow::ArrowCABI::ArrowArray.new
+      c3.length = 1_i64
+      c3.n_buffers = 4_i64
+      c3.buffers = bufs3.to_unsafe
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c3), Arrow::DataType.utf8_view, pool) }
+
+      # 4. Out-of-bounds buffer_index
+      bad_bidx_view = StaticArray[Arrow::StringView.new(16, 0x7878_7878_u32, 2, 0)]
+      bufs4 = StaticArray[Pointer(Void).null, bad_bidx_view.to_unsafe.as(Void*), data_bytes.to_unsafe.as(Void*), sizes1.to_unsafe.as(Void*)]
+      c4 = Arrow::ArrowCABI::ArrowArray.new
+      c4.length = 1_i64
+      c4.n_buffers = 4_i64
+      c4.buffers = bufs4.to_unsafe
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c4), Arrow::DataType.utf8_view, pool) }
+
+      # 5. Slice exceeding variadic buffer size
+      oob_slice_view = StaticArray[Arrow::StringView.new(20, 0x7878_7878_u32, 0, 16)]
+      bufs5 = StaticArray[Pointer(Void).null, oob_slice_view.to_unsafe.as(Void*), data_bytes.to_unsafe.as(Void*), sizes1.to_unsafe.as(Void*)]
+      c5 = Arrow::ArrowCABI::ArrowArray.new
+      c5.length = 1_i64
+      c5.n_buffers = 4_i64
+      c5.buffers = bufs5.to_unsafe
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c5), Arrow::DataType.utf8_view, pool) }
+
+      # 6. Null data buffer referenced by outline view
+      ok_view = StaticArray[Arrow::StringView.new(16, 0x7878_7878_u32, 0, 0)]
+      bufs6 = StaticArray[Pointer(Void).null, ok_view.to_unsafe.as(Void*), Pointer(Void).null, sizes1.to_unsafe.as(Void*)]
+      c6 = Arrow::ArrowCABI::ArrowArray.new
+      c6.length = 1_i64
+      c6.n_buffers = 4_i64
+      c6.buffers = bufs6.to_unsafe
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c6), Arrow::DataType.utf8_view, pool) }
+
+      # 7. Empty len == 0 Utf8View with null views buffer imports cleanly
+      c_empty = Arrow::ArrowCABI::ArrowArray.new
+      c_empty.length = 0_i64
+      c_empty.n_buffers = 3_i64
+      c_empty.buffers = bufs_null_v.to_unsafe
+      imp_empty = Arrow::CDataInterface.import_array(pointerof(c_empty), Arrow::DataType.utf8_view, pool).as(Arrow::Utf8ViewArray)
+      imp_empty.length.should eq(0)
+      imp_empty.release
+    end
+  end
+
+  it "validates FFI inputs, empty List/Map with null offsets, ordered dictionary flag, and word-wise bitmaps" do
+    with_checked_pool do |pool|
+      # Empty List and Map with null offsets buffer
+      empty_vals = Arrow::Int64Array.from_values([] of Int64, pool: pool)
+      c_empty_vals = Arrow::CDataInterface.export_array(empty_vals)
+      empty_vals.release
+
+      null_bufs = StaticArray[Pointer(Void).null, Pointer(Void).null]
+      list_children = StaticArray[pointerof(c_empty_vals)]
+      c_empty_list = Arrow::ArrowCABI::ArrowArray.new
+      c_empty_list.length = 0_i64
+      c_empty_list.null_count = 0_i64
+      c_empty_list.n_buffers = 2_i64
+      c_empty_list.buffers = null_bufs.to_unsafe
+      c_empty_list.n_children = 1_i64
+      c_empty_list.children = list_children.to_unsafe
+
+      imp_list = Arrow::CDataInterface.import_array(pointerof(c_empty_list), Arrow::DataType.list(Arrow::DataType.int64), pool).as(Arrow::ListArray)
+      imp_list.length.should eq(0)
+      imp_list.offsets_ptr[0].should eq(0_i32)
+      imp_list.release
+      Arrow::CDataInterface.release_array(pointerof(c_empty_vals))
+
+      empty_entries = Arrow::StructArray.new(
+        ["key", "value"],
+        [Arrow::Utf8ViewArray.from_values([] of String, pool: pool), Arrow::Int64Array.from_values([] of Int64, pool: pool)] of Arrow::ColumnArray,
+        0
+      )
+      c_empty_entries = Arrow::CDataInterface.export_array(empty_entries)
+      empty_entries.release
+      map_children = StaticArray[pointerof(c_empty_entries)]
+      c_empty_map = Arrow::ArrowCABI::ArrowArray.new
+      c_empty_map.length = 0_i64
+      c_empty_map.null_count = 0_i64
+      c_empty_map.n_buffers = 2_i64
+      c_empty_map.buffers = null_bufs.to_unsafe
+      c_empty_map.n_children = 1_i64
+      c_empty_map.children = map_children.to_unsafe
+
+      imp_map = Arrow::CDataInterface.import_array(
+        pointerof(c_empty_map),
+        Arrow::DataType.map(Arrow::DataType.utf8_view, Arrow::DataType.int64),
+        pool
+      ).as(Arrow::MapArray)
+      imp_map.length.should eq(0)
+      imp_map.offsets_ptr[0].should eq(0_i32)
+      imp_map.release
+      Arrow::CDataInterface.release_array(pointerof(c_empty_entries))
+
+      # ARROW_FLAG_DICTIONARY_ORDERED round-trip
+      ordered_dict_dt = Arrow::DataType.new(
+        Arrow::TypeKind::Dictionary,
+        child_types: [Arrow::DataType.int32, Arrow::DataType.utf8_view],
+        keys_sorted: true
+      )
+      c_ord_field = Arrow::CDataInterface.export_field(Arrow::Field.new("ord_d", ordered_dict_dt))
+      (c_ord_field.flags & Arrow::ArrowCABI::ARROW_FLAG_DICTIONARY_ORDERED).should_not eq(0_i64)
+      imp_ord_field = Arrow::CDataInterface.import_field(pointerof(c_ord_field))
+      imp_ord_field.data_type.keys_sorted?.should be_true
+      imp_ord_field.data_type.should eq(ordered_dict_dt)
+      Arrow::CDataInterface.release_schema(pointerof(c_ord_field))
+
+      # null_count > 0 with null validity buffer raises SchemaError
+      vals_i64 = StaticArray[1_i64, 2_i64]
+      bufs_missing_val = StaticArray[Pointer(Void).null, vals_i64.to_unsafe.as(Void*)]
+      c_bad_null = Arrow::ArrowCABI::ArrowArray.new
+      c_bad_null.length = 2_i64
+      c_bad_null.null_count = 1_i64
+      c_bad_null.n_buffers = 2_i64
+      c_bad_null.buffers = bufs_missing_val.to_unsafe
+      expect_raises(Arrow::SchemaError) do
+        Arrow::CDataInterface.import_array(pointerof(c_bad_null), Arrow::DataType.int64, pool)
+      end
+
+      # Negative length / offset rejected
+      c_neg = Arrow::ArrowCABI::ArrowArray.new
+      c_neg.length = -1_i64
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c_neg), Arrow::DataType.int64, pool) }
+      c_neg.length = 1_i64
+      c_neg.offset = -2_i64
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_array(pointerof(c_neg), Arrow::DataType.int64, pool) }
+
+      # Null stream callbacks rejected cleanly
+      c_null_stream = Arrow::ArrowCABI::ArrowArrayStream.new
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_stream_schema(pointerof(c_null_stream)) }
+      expect_raises(Arrow::SchemaError) { Arrow::CDataInterface.import_stream(pointerof(c_null_stream), pool) }
+
+      # Stream producer error does not unwind across C ABI and reports get_last_error
+      err_schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.int64)])
+      bad_producer = -> : Arrow::RecordBatch? { raise "producer exploded" }
+      c_err_stream = Arrow::CDataInterface.export_stream(err_schema, bad_producer, pool)
+      expect_raises(Arrow::Error, /producer exploded/) do
+        Arrow::CDataInterface.import_stream(pointerof(c_err_stream), pool)
+      end
+      Arrow::CDataInterface.release_stream(pointerof(c_err_stream))
+
+      # Multi-word bitmap copy across arbitrary bit offsets (0, 1, 3, 7, 8, 13, 65)
+      bool_vals = Array(Bool?).new(150) { |i| i % 5 == 0 ? nil : (i % 3 == 0) }
+      full_bools = Arrow::BooleanArray.from_nullable(bool_vals, pool: pool)
+      [0, 1, 3, 7, 8, 13, 65].each do |off|
+        slice_len = 150 - off - 3
+        sliced = full_bools.slice(off, slice_len)
+        c_b = Arrow::CDataInterface.export_array(sliced)
+        sliced.release
+        imp_b = Arrow::CDataInterface.import_array(pointerof(c_b), Arrow::DataType.boolean, pool).as(Arrow::BooleanArray)
+        imp_b.to_a.should eq(bool_vals[off, slice_len])
+        Arrow::CDataInterface.release_array(pointerof(c_b))
+        imp_b.release
+      end
+      full_bools.release
+
+      # Negative metadata klen/vlen rejected
+      bad_meta_k = StaticArray[1_i32, -5_i32]
+      expect_raises(Arrow::SchemaError) do
+        Arrow::CDataInterface.decode_metadata(bad_meta_k.to_unsafe.as(LibC::Char*))
+      end
+      bad_meta_v = StaticArray[1_i32, 0_i32, -3_i32]
+      expect_raises(Arrow::SchemaError) do
+        Arrow::CDataInterface.decode_metadata(bad_meta_v.to_unsafe.as(LibC::Char*))
+      end
+
+      Arrow::CDataInterface.live_export_pins.should eq(0)
+    end
+  end
+
+  it "releases all partial allocations on MemoryLimitError during complex nested FFI import" do
+    with_checked_pool do |src_pool|
+      list_dt = Arrow::DataType.list(Arrow::DataType.int64)
+      struct_dt = Arrow::DataType.struct_type([{"k", Arrow::DataType.int32}, {"v", Arrow::DataType.utf8_view}])
+      map_dt = Arrow::DataType.map(Arrow::DataType.utf8_view, Arrow::DataType.int64)
+      dict_dt = Arrow::DataType.dictionary(Arrow::DataType.int32, Arrow::DataType.utf8_view)
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("l", list_dt),
+        Arrow::Field.new("s", struct_dt),
+        Arrow::Field.new("m", map_dt),
+        Arrow::Field.new("d", dict_dt),
+      ])
+
+      list_arr = Arrow::ListArray.from_int64_lists([[1_i64, 2_i64], nil, [3_i64]], pool: src_pool)
+      s_k = Arrow::Int32Array.from_values([10_i32, 20_i32, 30_i32], pool: src_pool)
+      s_v = Arrow::Utf8ViewArray.from_nullable(["a", "b", "long-struct-field-value"], pool: src_pool)
+      struct_arr = Arrow::StructArray.new(["k", "v"], [s_k, s_v] of Arrow::ColumnArray, 3)
+      mk = Arrow::Utf8ViewArray.from_values(["x", "y", "z-long-map-key-payload"], pool: src_pool)
+      mv = Arrow::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: src_pool)
+      mb = Arrow::MapArrayBuilder.new(3, pool: src_pool)
+      mb.append_map(2)
+      mb.append_null
+      mb.append_map(1)
+      map_arr = mb.finish(mk, mv, map_dt)
+      raw_u = Arrow::Utf8ViewArray.from_nullable(["east", nil, "long-dict-value-entry"], pool: src_pool)
+      dict_arr = Arrow::DictionaryArray.encode(raw_u, pool: src_pool)
+      raw_u.release
+
+      batch = Arrow::RecordBatch.new(schema, [list_arr, struct_arr, map_arr, dict_arr] of Arrow::ColumnArray)
+      c_schema, c_array = Arrow::CDataInterface.export_batch(batch, src_pool)
+      batch.release
+
+      [64_i64, 128_i64, 256_i64, 384_i64, 512_i64, 768_i64, 1024_i64].each do |lim|
+        with_checked_pool(limit_bytes: lim) do |imp_pool|
+          begin
+            imp = Arrow::CDataInterface.import_batch(pointerof(c_schema), pointerof(c_array), imp_pool)
+            imp.release
+          rescue Arrow::MemoryLimitError
+            imp_pool.used_bytes.should eq(0_i64)
+            imp_pool.live_allocations.should eq(0_i64)
+          end
+        end
+      end
+
+      Arrow::CDataInterface.release_array(pointerof(c_array))
+      Arrow::CDataInterface.release_schema(pointerof(c_schema))
       Arrow::CDataInterface.live_export_pins.should eq(0)
     end
   end
