@@ -91,28 +91,30 @@ module Arrow
 
     # Holds retained off-GC arrays and C pointer arrays for an exported `ArrowArray`.
     private class ArrayExportPin
-      getter owned_arrays : Array(ColumnArray)
+      getter owned_array : ColumnArray?
       getter buffer_ptrs : Pointer(Void*)
       getter child_ptrs : Pointer(ArrowCABI::ArrowArray*)
       getter child_structs : Pointer(ArrowCABI::ArrowArray)
       getter child_count : Int32
-      getter owned_buffers : Array(AlignedBuffer)
+      getter owned_buffers : Array(AlignedBuffer)?
       getter dictionary_struct : Pointer(ArrowCABI::ArrowArray)
+      getter exported_offset : Int64
 
       def initialize(
-        @owned_arrays : Array(ColumnArray),
+        @owned_array : ColumnArray? = nil,
         @buffer_ptrs : Pointer(Void*) = Pointer(Void*).null,
         @child_ptrs : Pointer(ArrowCABI::ArrowArray*) = Pointer(ArrowCABI::ArrowArray*).null,
         @child_structs : Pointer(ArrowCABI::ArrowArray) = Pointer(ArrowCABI::ArrowArray).null,
         @child_count : Int32 = 0,
-        @owned_buffers : Array(AlignedBuffer) = [] of AlignedBuffer,
+        @owned_buffers : Array(AlignedBuffer)? = nil,
         @dictionary_struct : Pointer(ArrowCABI::ArrowArray) = Pointer(ArrowCABI::ArrowArray).null,
+        @exported_offset : Int64 = 0_i64,
       )
       end
 
       def release_all : Nil
-        @owned_arrays.each(&.release)
-        @owned_buffers.each(&.release)
+        @owned_array.try(&.release)
+        @owned_buffers.try(&.each(&.release))
         AlignedLibC.free(@buffer_ptrs.as(Void*)) unless @buffer_ptrs.null?
         AlignedLibC.free(@child_ptrs.as(Void*)) unless @child_ptrs.null?
         AlignedLibC.free(@child_structs.as(Void*)) unless @child_structs.null?
@@ -121,6 +123,8 @@ module Arrow
     end
 
     # Holds allocated C strings, metadata, dictionary, and child arrays for an exported `ArrowSchema`.
+    # When `arena_ptr` is non-null, child structs, child pointers, and simple leaf field names
+    # are packed into a single contiguous off-GC allocation freed in one `free` call.
     private class SchemaExportPin
       getter format_cstr : Pointer(UInt8)
       getter name_cstr : Pointer(UInt8)
@@ -129,15 +133,19 @@ module Arrow
       getter child_structs : Pointer(ArrowCABI::ArrowSchema)
       getter child_count : Int32
       getter dictionary_struct : Pointer(ArrowCABI::ArrowSchema)
+      getter arena_ptr : Pointer(UInt8)
+      getter? has_releasable_children : Bool
 
       def initialize(
-        @format_cstr : Pointer(UInt8),
-        @name_cstr : Pointer(UInt8),
+        @format_cstr : Pointer(UInt8) = Pointer(UInt8).null,
+        @name_cstr : Pointer(UInt8) = Pointer(UInt8).null,
         @metadata_buf : Pointer(UInt8) = Pointer(UInt8).null,
         @child_ptrs : Pointer(ArrowCABI::ArrowSchema*) = Pointer(ArrowCABI::ArrowSchema*).null,
         @child_structs : Pointer(ArrowCABI::ArrowSchema) = Pointer(ArrowCABI::ArrowSchema).null,
         @child_count : Int32 = 0,
         @dictionary_struct : Pointer(ArrowCABI::ArrowSchema) = Pointer(ArrowCABI::ArrowSchema).null,
+        @arena_ptr : Pointer(UInt8) = Pointer(UInt8).null,
+        @has_releasable_children : Bool = true,
       )
       end
 
@@ -145,8 +153,12 @@ module Arrow
         AlignedLibC.free(@format_cstr.as(Void*)) unless @format_cstr.null?
         AlignedLibC.free(@name_cstr.as(Void*)) unless @name_cstr.null?
         AlignedLibC.free(@metadata_buf.as(Void*)) unless @metadata_buf.null?
-        AlignedLibC.free(@child_ptrs.as(Void*)) unless @child_ptrs.null?
-        AlignedLibC.free(@child_structs.as(Void*)) unless @child_structs.null?
+        if !@arena_ptr.null?
+          AlignedLibC.free(@arena_ptr.as(Void*))
+        else
+          AlignedLibC.free(@child_ptrs.as(Void*)) unless @child_ptrs.null?
+          AlignedLibC.free(@child_structs.as(Void*)) unless @child_structs.null?
+        end
         AlignedLibC.free(@dictionary_struct.as(Void*)) unless @dictionary_struct.null?
       end
     end
@@ -214,6 +226,10 @@ module Arrow
     @@schema_pins = {} of UInt64 => SchemaExportPin
     @@stream_pins = {} of UInt64 => StreamExportPin
     @@stream_wire_schemas = {} of Tuple(UInt64, UInt64) => Array(WireFieldInfo)
+
+    @@array_release_cb : (ArrowCABI::ArrowArray* -> Void) = ->(ptr : ArrowCABI::ArrowArray*) { CDataInterface.release_array_cb(ptr) }
+    @@schema_release_cb : (ArrowCABI::ArrowSchema* -> Void) = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.release_schema_cb(ptr) }
+    @@schema_noop_release_cb : (ArrowCABI::ArrowSchema* -> Void) = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.noop_release_schema_cb(ptr) }
 
     def live_export_pins : Int32
       @@pin_mutex.synchronize { @@array_pins.size + @@schema_pins.size + @@stream_pins.size }
@@ -448,14 +464,95 @@ module Arrow
       result
     end
 
+    # Returns a static compile-time null-terminated C string pointer for constant
+    # Arrow C Data Interface format strings, or `nil` for parameterized types.
+    @[AlwaysInline]
+    private def static_format_cstr(dt : DataType) : Pointer(UInt8)?
+      case dt.kind
+      when .null?        then "n".to_unsafe
+      when .boolean?     then "b".to_unsafe
+      when .int8?        then "c".to_unsafe
+      when .int16?       then "s".to_unsafe
+      when .int32?       then "i".to_unsafe
+      when .int64?       then "l".to_unsafe
+      when .uint8?       then "C".to_unsafe
+      when .uint16?      then "S".to_unsafe
+      when .uint32?      then "I".to_unsafe
+      when .uint64?      then "L".to_unsafe
+      when .float32?     then "f".to_unsafe
+      when .float64?     then "g".to_unsafe
+      when .utf8_view?   then "vu".to_unsafe
+      when .binary_view? then "vz".to_unsafe
+      when .date32?      then "tdD".to_unsafe
+      when .interval?
+        case (dt.interval_unit || IntervalUnit::MonthDayNano)
+        when .year_month?     then "tiM".to_unsafe
+        when .day_time?       then "tiD".to_unsafe
+        when .month_day_nano? then "tin".to_unsafe
+        else                       "tin".to_unsafe
+        end
+      when .list?   then "+l".to_unsafe
+      when .struct? then "+s".to_unsafe
+      when .map?    then "+m".to_unsafe
+      else
+        nil
+      end
+    end
+
+    # Parses a C format string directly from its null-terminated bytes without
+    # allocating a Crystal `String` for standard fixed/view/nested types.
+    @[AlwaysInline]
+    private def parse_format_cstr(c_fmt : LibC::Char*) : {DataType, WireStringKind}
+      p = c_fmt.as(Pointer(UInt8))
+      b0 = p[0]
+      if b0 != 0_u8 && p[1] == 0_u8
+        case b0
+        when 'n'.ord.to_u8 then return {DataType.null, WireStringKind::Default}
+        when 'b'.ord.to_u8 then return {DataType.boolean, WireStringKind::Default}
+        when 'c'.ord.to_u8 then return {DataType.int8, WireStringKind::Default}
+        when 's'.ord.to_u8 then return {DataType.int16, WireStringKind::Default}
+        when 'i'.ord.to_u8 then return {DataType.int32, WireStringKind::Default}
+        when 'l'.ord.to_u8 then return {DataType.int64, WireStringKind::Default}
+        when 'C'.ord.to_u8 then return {DataType.uint8, WireStringKind::Default}
+        when 'S'.ord.to_u8 then return {DataType.uint16, WireStringKind::Default}
+        when 'I'.ord.to_u8 then return {DataType.uint32, WireStringKind::Default}
+        when 'L'.ord.to_u8 then return {DataType.uint64, WireStringKind::Default}
+        when 'f'.ord.to_u8 then return {DataType.float32, WireStringKind::Default}
+        when 'g'.ord.to_u8 then return {DataType.float64, WireStringKind::Default}
+        when 'u'.ord.to_u8 then return {DataType.utf8_view, WireStringKind::Utf8}
+        when 'U'.ord.to_u8 then return {DataType.utf8_view, WireStringKind::LargeUtf8}
+        when 'z'.ord.to_u8 then return {DataType.binary_view, WireStringKind::Binary}
+        when 'Z'.ord.to_u8 then return {DataType.binary_view, WireStringKind::LargeBinary}
+        end
+      elsif b0 == 'v'.ord.to_u8 && p[2] == 0_u8
+        if p[1] == 'u'.ord.to_u8
+          return {DataType.utf8_view, WireStringKind::Default}
+        elsif p[1] == 'z'.ord.to_u8
+          return {DataType.binary_view, WireStringKind::Default}
+        end
+      elsif b0 == 't'.ord.to_u8 && p[1] == 'd'.ord.to_u8 && p[2] == 'D'.ord.to_u8 && p[3] == 0_u8
+        return {DataType.date32, WireStringKind::Default}
+      elsif b0 == 't'.ord.to_u8 && p[1] == 'i'.ord.to_u8 && p[3] == 0_u8
+        case p[2]
+        when 'M'.ord.to_u8 then return {DataType.interval(IntervalUnit::YearMonth), WireStringKind::Default}
+        when 'D'.ord.to_u8 then return {DataType.interval(IntervalUnit::DayTime), WireStringKind::Default}
+        when 'n'.ord.to_u8 then return {DataType.interval(IntervalUnit::MonthDayNano), WireStringKind::Default}
+        end
+      end
+      fmt = String.new(c_fmt)
+      {data_type_from_format(fmt), WireStringKind::Default}
+    end
+
     # ------------------------------------------------------------------
     # Schema Export & Import
     # ------------------------------------------------------------------
     def export_field(field : Field) : ArrowCABI::ArrowSchema
       dt = field.data_type
-      fmt_str = format_for(dt)
+      static_fmt = static_format_cstr(dt)
       fmt_ptr = Pointer(UInt8).null
+      owned_fmt_ptr = Pointer(UInt8).null
       name_ptr = Pointer(UInt8).null
+      owned_name_ptr = Pointer(UInt8).null
       meta_ptr = Pointer(UInt8).null
       child_structs = Pointer(ArrowCABI::ArrowSchema).null
       child_ptrs = Pointer(ArrowCABI::ArrowSchema*).null
@@ -469,8 +566,20 @@ module Arrow
       flags |= ArrowCABI::ARROW_FLAG_DICTIONARY_ORDERED if dt.dictionary? && dt.keys_sorted?
 
       pin_id = begin
-        fmt_ptr = dup_cstr(fmt_str)
-        name_ptr = dup_cstr(field.name)
+        if sf = static_fmt
+          fmt_ptr = sf
+        else
+          owned_fmt_ptr = dup_cstr(format_for(dt))
+          fmt_ptr = owned_fmt_ptr
+        end
+
+        if field.name.empty?
+          name_ptr = "".to_unsafe
+        else
+          owned_name_ptr = dup_cstr(field.name)
+          name_ptr = owned_name_ptr
+        end
+
         meta_ptr = encode_metadata(field.metadata)
 
         if dt.list?
@@ -506,13 +615,13 @@ module Arrow
         end
 
         register_schema_pin(
-          SchemaExportPin.new(fmt_ptr, name_ptr, meta_ptr, child_ptrs, child_structs, n_children, dict_struct)
+          SchemaExportPin.new(owned_fmt_ptr, owned_name_ptr, meta_ptr, child_ptrs, child_structs, n_children, dict_struct)
         )
       rescue ex
         exported_children.times { |i| release_schema(child_structs + i) }
         release_schema(dict_struct) if dict_exported
-        AlignedLibC.free(fmt_ptr.as(Void*)) unless fmt_ptr.null?
-        AlignedLibC.free(name_ptr.as(Void*)) unless name_ptr.null?
+        AlignedLibC.free(owned_fmt_ptr.as(Void*)) unless owned_fmt_ptr.null?
+        AlignedLibC.free(owned_name_ptr.as(Void*)) unless owned_name_ptr.null?
         AlignedLibC.free(meta_ptr.as(Void*)) unless meta_ptr.null?
         AlignedLibC.free(child_ptrs.as(Void*)) unless child_ptrs.null?
         AlignedLibC.free(child_structs.as(Void*)) unless child_structs.null?
@@ -528,54 +637,110 @@ module Arrow
       s.n_children = n_children.to_i64
       s.children = child_ptrs
       s.dictionary = dict_struct
-      s.release = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.release_schema_cb(ptr) }
+      s.release = @@schema_release_cb
       s.private_data = Pointer(Void).new(pin_id)
       s
     end
 
     def export_schema(schema : Schema) : ArrowCABI::ArrowSchema
       n = schema.size
-      fmt_ptr = Pointer(UInt8).null
-      name_ptr = Pointer(UInt8).null
+      fields_ptr = schema.fields.to_unsafe
       meta_ptr = Pointer(UInt8).null
+      arena_ptr = Pointer(UInt8).null
       child_structs = Pointer(ArrowCABI::ArrowSchema).null
       child_ptrs = Pointer(ArrowCABI::ArrowSchema*).null
       exported_children = 0
+      has_complex_children = false
 
+      # Calculate single contiguous arena size:
+      # [child_structs: n * sizeof(ArrowSchema)][child_ptrs: n * sizeof(ArrowSchema*)][leaf names...]
+      structs_bytes = n.to_i64 * sizeof(ArrowCABI::ArrowSchema).to_i64
+      ptrs_bytes = n.to_i64 * sizeof(Pointer(ArrowCABI::ArrowSchema)).to_i64
+      names_bytes = 0_i64
+      i = 0
+      while i < n
+        f = fields_ptr[i]
+        dt = f.data_type
+        if !dt.nested? && f.metadata.nil? && !static_format_cstr(dt).nil?
+          names_bytes &+= f.name.bytesize.to_i64 + 1_i64
+        else
+          has_complex_children = true
+        end
+        i &+= 1
+      end
+
+      total_arena = structs_bytes + ptrs_bytes + names_bytes
       pin_id = begin
-        fmt_ptr = dup_cstr("+s")
-        name_ptr = dup_cstr("")
         meta_ptr = encode_metadata(schema.metadata)
-        child_structs = alloc_c_array(ArrowCABI::ArrowSchema, n)
-        child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowSchema), n)
-        n.times do |i|
-          child_structs[i] = export_field(schema[i])
-          child_ptrs[i] = child_structs + i
-          exported_children = i + 1
+        if total_arena > 0
+          raw_arena = LibC.malloc(total_arena.to_u64)
+          raise Error.new("malloc failed for ArrowSchema arena") if raw_arena.null?
+          arena_ptr = raw_arena.as(Pointer(UInt8))
+          child_structs = arena_ptr.as(Pointer(ArrowCABI::ArrowSchema))
+          child_ptrs = (arena_ptr + structs_bytes).as(Pointer(ArrowCABI::ArrowSchema*))
+          name_cursor = arena_ptr + structs_bytes + ptrs_bytes
+
+          i = 0
+          while i < n
+            f = fields_ptr[i]
+            dt = f.data_type
+            sf = (!dt.nested? && f.metadata.nil?) ? static_format_cstr(dt) : nil
+            if sf
+              fname = f.name
+              flen = fname.bytesize
+              if flen > 0
+                AlignedLibC.memcpy(name_cursor.as(Void*), fname.to_unsafe.as(Void*), flen.to_u64)
+              end
+              name_cursor[flen] = 0_u8
+              cs = ArrowCABI::ArrowSchema.new
+              cs.format = sf.as(LibC::Char*)
+              cs.name = name_cursor.as(LibC::Char*)
+              cs.metadata = Pointer(LibC::Char).null
+              cs.flags = f.nullable? ? ArrowCABI::ARROW_FLAG_NULLABLE : 0_i64
+              cs.n_children = 0_i64
+              cs.children = Pointer(ArrowCABI::ArrowSchema*).null
+              cs.dictionary = Pointer(ArrowCABI::ArrowSchema).null
+              cs.release = @@schema_noop_release_cb
+              cs.private_data = Pointer(Void).null
+              child_structs[i] = cs
+              name_cursor += flen + 1
+            else
+              child_structs[i] = export_field(f)
+            end
+            child_ptrs[i] = child_structs + i
+            exported_children = i + 1
+            i &+= 1
+          end
         end
 
-        register_schema_pin(SchemaExportPin.new(fmt_ptr, name_ptr, meta_ptr, child_ptrs, child_structs, n))
+        register_schema_pin(
+          SchemaExportPin.new(
+            metadata_buf: meta_ptr,
+            child_ptrs: child_ptrs,
+            child_structs: child_structs,
+            child_count: n,
+            arena_ptr: arena_ptr,
+            has_releasable_children: has_complex_children,
+          )
+        )
       rescue ex
-        exported_children.times do |i|
-          release_schema(child_structs + i)
+        if has_complex_children
+          exported_children.times { |ci| release_schema(child_structs + ci) }
         end
-        AlignedLibC.free(fmt_ptr.as(Void*)) unless fmt_ptr.null?
-        AlignedLibC.free(name_ptr.as(Void*)) unless name_ptr.null?
         AlignedLibC.free(meta_ptr.as(Void*)) unless meta_ptr.null?
-        AlignedLibC.free(child_ptrs.as(Void*)) unless child_ptrs.null?
-        AlignedLibC.free(child_structs.as(Void*)) unless child_structs.null?
+        AlignedLibC.free(arena_ptr.as(Void*)) unless arena_ptr.null?
         raise ex
       end
 
       s = ArrowCABI::ArrowSchema.new
-      s.format = fmt_ptr.as(LibC::Char*)
-      s.name = name_ptr.as(LibC::Char*)
+      s.format = "+s".to_unsafe.as(LibC::Char*)
+      s.name = "".to_unsafe.as(LibC::Char*)
       s.metadata = meta_ptr.as(LibC::Char*)
       s.flags = 0_i64
       s.n_children = n.to_i64
       s.children = child_ptrs
       s.dictionary = Pointer(ArrowCABI::ArrowSchema).null
-      s.release = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.release_schema_cb(ptr) }
+      s.release = @@schema_release_cb
       s.private_data = Pointer(Void).new(pin_id)
       s
     end
@@ -586,8 +751,30 @@ module Arrow
     end
 
     def import_schema(c_schema : Pointer(ArrowCABI::ArrowSchema)) : Schema
-      schema, _ = import_schema_with_wire(c_schema)
-      schema
+      raise SchemaError.new("Null ArrowSchema pointer") if c_schema.null?
+      cs = c_schema.value
+      raise SchemaError.new("ArrowSchema has null format pointer") if cs.format.null?
+      fp = cs.format.as(Pointer(UInt8))
+      unless fp[0] == '+'.ord.to_u8 && fp[1] == 's'.ord.to_u8 && fp[2] == 0_u8
+        raise SchemaError.new("Expected Arrow struct schema ('+s'), got #{String.new(cs.format).inspect}")
+      end
+      if cs.n_children < 0 || cs.n_children > Int32::MAX
+        raise SchemaError.new("Invalid ArrowSchema n_children: #{cs.n_children}")
+      end
+
+      n = cs.n_children.to_i32
+      raise SchemaError.new("ArrowSchema has null children pointer for #{n} children") if n > 0 && cs.children.null?
+      children = cs.children
+      fields = Array(Field).new(n)
+      i = 0
+      while i < n
+        child_ptr = children[i]
+        raise SchemaError.new("ArrowSchema child #{i} is null") if child_ptr.null?
+        fields << import_field_fast(child_ptr, i)
+        i &+= 1
+      end
+      metadata = decode_metadata(cs.metadata)
+      Schema.new(owned_fields: fields, metadata: metadata)
     end
 
     def release_schema(c_schema : Pointer(ArrowCABI::ArrowSchema)) : Nil
@@ -627,27 +814,27 @@ module Arrow
       n_children = 0
       exported_children = 0
       dict_exported = false
-      owned_buffers = [] of AlignedBuffer
+      owned_buffers : Array(AlignedBuffer)? = nil
 
       pin_id = begin
         case retained
         when NullColumnArray
           arr.n_buffers = 0_i64
           arr.buffers = Pointer(Void*).null
-        when Int8Array    then bufs = export_fixed_width_buffers(retained.values, retained.validity, 1_i64, pointerof(arr), owned_buffers)
-        when Int16Array   then bufs = export_fixed_width_buffers(retained.values, retained.validity, 2_i64, pointerof(arr), owned_buffers)
-        when Int32Array   then bufs = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr), owned_buffers)
-        when Int64Array   then bufs = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr), owned_buffers)
-        when UInt8Array   then bufs = export_fixed_width_buffers(retained.values, retained.validity, 1_i64, pointerof(arr), owned_buffers)
-        when UInt16Array  then bufs = export_fixed_width_buffers(retained.values, retained.validity, 2_i64, pointerof(arr), owned_buffers)
-        when UInt32Array  then bufs = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr), owned_buffers)
-        when UInt64Array  then bufs = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr), owned_buffers)
-        when Float32Array then bufs = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr), owned_buffers)
-        when Float64Array then bufs = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr), owned_buffers)
+        when Int8Array    then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 1_i64, pointerof(arr))
+        when Int16Array   then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 2_i64, pointerof(arr))
+        when Int32Array   then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr))
+        when Int64Array   then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr))
+        when UInt8Array   then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 1_i64, pointerof(arr))
+        when UInt16Array  then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 2_i64, pointerof(arr))
+        when UInt32Array  then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr))
+        when UInt64Array  then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr))
+        when Float32Array then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr))
+        when Float64Array then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr))
         when Decimal128Array
-          bufs = export_fixed_width_buffers(retained.values, retained.validity, Decimal128Array::BYTE_WIDTH.to_i64, pointerof(arr), owned_buffers)
+          bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, Decimal128Array::BYTE_WIDTH.to_i64, pointerof(arr))
         when IntervalArray
-          bufs = export_fixed_width_buffers(retained.values, retained.validity, retained.byte_width.to_i64, pointerof(arr), owned_buffers)
+          bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, retained.byte_width.to_i64, pointerof(arr))
         when BooleanArray
           bufs = alloc_c_array(Pointer(Void), 2)
           if v = retained.validity
@@ -656,10 +843,12 @@ module Arrow
               bufs[1] = retained.values.buffer.data_ptr.as(Void*)
               arr.offset = retained.values.bit_offset.to_i64
             else
+              ob = [] of AlignedBuffer
               repacked_valid = repack_bitmap_to_zero_offset(v)
-              owned_buffers << repacked_valid
+              ob << repacked_valid
               repacked_vals = repack_bitmap_to_zero_offset(retained.values)
-              owned_buffers << repacked_vals
+              ob << repacked_vals
+              owned_buffers = ob
               bufs[0] = repacked_valid.data_ptr.as(Void*)
               bufs[1] = repacked_vals.data_ptr.as(Void*)
               arr.offset = 0_i64
@@ -672,11 +861,15 @@ module Arrow
           arr.n_buffers = 2_i64
           arr.buffers = bufs
         when Utf8ViewArray
-          bufs = export_view_buffers(retained, pointerof(arr), owned_buffers)
+          ob = [] of AlignedBuffer
+          bufs = export_view_buffers(retained, pointerof(arr), ob)
+          owned_buffers = ob
         when BinaryViewArray
-          bufs = export_view_buffers(retained, pointerof(arr), owned_buffers)
+          ob = [] of AlignedBuffer
+          bufs = export_view_buffers(retained, pointerof(arr), ob)
+          owned_buffers = ob
         when ListArray
-          bufs = export_offset_list_buffers(retained.offsets, retained.offset, retained.validity, pointerof(arr), owned_buffers)
+          bufs, owned_buffers = export_offset_list_buffers(retained.offsets, retained.offset, retained.validity, pointerof(arr))
           n_children = 1
           child_structs = alloc_c_array(ArrowCABI::ArrowArray, 1)
           child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowArray), 1)
@@ -686,7 +879,7 @@ module Arrow
           arr.n_children = 1_i64
           arr.children = child_ptrs
         when MapArray
-          bufs = export_offset_list_buffers(retained.offsets, retained.offset, retained.validity, pointerof(arr), owned_buffers)
+          bufs, owned_buffers = export_offset_list_buffers(retained.offsets, retained.offset, retained.validity, pointerof(arr))
           n_children = 1
           child_structs = alloc_c_array(ArrowCABI::ArrowArray, 1)
           child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowArray), 1)
@@ -702,7 +895,7 @@ module Arrow
               bufs[0] = v.buffer.data_ptr.as(Void*)
             else
               repacked = repack_bitmap_to_zero_offset(v)
-              owned_buffers << repacked
+              owned_buffers = [repacked]
               bufs[0] = repacked.data_ptr.as(Void*)
             end
           else
@@ -725,7 +918,7 @@ module Arrow
           arr.n_children = n_children.to_i64
           arr.children = child_ptrs
         when DictionaryArray
-          bufs = export_fixed_width_buffers(retained.keys.values, retained.validity, 4_i64, pointerof(arr), owned_buffers)
+          bufs, owned_buffers = export_fixed_width_buffers(retained.keys.values, retained.validity, 4_i64, pointerof(arr))
           dict_struct = alloc_c_array(ArrowCABI::ArrowArray, 1)
           dict_struct[0] = export_array(retained.values, pool)
           dict_exported = true
@@ -736,20 +929,21 @@ module Arrow
 
         register_array_pin(
           ArrayExportPin.new(
-            [retained] of ColumnArray,
+            retained,
             bufs,
             child_ptrs,
             child_structs,
             n_children,
             owned_buffers,
-            dict_struct
+            dict_struct,
+            arr.offset
           )
         )
       rescue ex
         exported_children.times { |i| release_array(child_structs + i) }
         release_array(dict_struct) if dict_exported
         retained.release
-        owned_buffers.each(&.release)
+        owned_buffers.try(&.each(&.release))
         AlignedLibC.free(bufs.as(Void*)) unless bufs.null?
         AlignedLibC.free(child_ptrs.as(Void*)) unless child_ptrs.null?
         AlignedLibC.free(child_structs.as(Void*)) unless child_structs.null?
@@ -757,7 +951,7 @@ module Arrow
         raise ex
       end
 
-      arr.release = ->(ptr : ArrowCABI::ArrowArray*) { CDataInterface.release_array_cb(ptr) }
+      arr.release = @@array_release_cb
       arr.private_data = Pointer(Void).new(pin_id)
       arr
     end
@@ -1034,6 +1228,12 @@ module Arrow
       end
     end
 
+    protected def noop_release_schema_cb(ptr : ArrowCABI::ArrowSchema*) : Void
+      return if ptr.null?
+      ptr.value.private_data = Pointer(Void).null
+      ptr.value.release = Proc(ArrowCABI::ArrowSchema*, Void).new(Pointer(Void).null, Pointer(Void).null)
+    end
+
     protected def release_schema_cb(ptr : ArrowCABI::ArrowSchema*) : Void
       return if ptr.null?
       begin
@@ -1041,10 +1241,12 @@ module Arrow
           pin_id = ptr.value.private_data.address
           pin = @@pin_mutex.synchronize { @@schema_pins.delete(pin_id) }
           if p = pin
-            p.child_count.times do |i|
-              begin
-                release_schema(p.child_structs + i)
-              rescue
+            if p.has_releasable_children?
+              p.child_count.times do |i|
+                begin
+                  release_schema(p.child_structs + i)
+                rescue
+                end
               end
             end
             unless p.dictionary_struct.null?
@@ -1097,6 +1299,26 @@ module Arrow
     # ------------------------------------------------------------------
     # Internal Schema / Wire Helpers
     # ------------------------------------------------------------------
+    private def import_field_fast(c_schema : Pointer(ArrowCABI::ArrowSchema), col_idx : Int32) : Field
+      cs = c_schema.value
+      raise SchemaError.new("ArrowSchema has null format pointer") if cs.format.null?
+      if cs.n_children < 0 || cs.n_children > Int32::MAX
+        raise SchemaError.new("Invalid ArrowSchema n_children: #{cs.n_children}")
+      end
+
+      fp = cs.format.as(Pointer(UInt8))
+      if cs.dictionary.null? && fp[0] != '+'.ord.to_u8
+        dt, _ = parse_format_cstr(cs.format)
+        name = cs.name.null? ? "col_#{col_idx}" : String.new(cs.name)
+        nullable = (cs.flags & ArrowCABI::ARROW_FLAG_NULLABLE) != 0
+        metadata = cs.metadata.null? ? nil : decode_metadata(cs.metadata)
+        return Field.new(name, dt, nullable: nullable, metadata: metadata)
+      end
+
+      field, _ = import_field_with_wire(c_schema, "col_#{col_idx}")
+      field
+    end
+
     private def import_field_with_wire(
       c_schema : Pointer(ArrowCABI::ArrowSchema),
       fallback_name : String = "",
@@ -1108,28 +1330,28 @@ module Arrow
         raise SchemaError.new("Invalid ArrowSchema n_children: #{cs.n_children}")
       end
 
-      fmt = String.new(cs.format)
+      fp = cs.format.as(Pointer(UInt8))
       name = cs.name.null? ? fallback_name : String.new(cs.name)
       nullable = (cs.flags & ArrowCABI::ARROW_FLAG_NULLABLE) != 0
-      metadata = decode_metadata(cs.metadata)
+      metadata = cs.metadata.null? ? nil : decode_metadata(cs.metadata)
 
       dt : DataType
       wire : WireFieldInfo
 
       if !cs.dictionary.null?
-        idx_dt = data_type_from_format(fmt)
+        idx_dt, _ = parse_format_cstr(cs.format)
         val_field, val_wire = import_field_with_wire(cs.dictionary, "")
         dict_ordered = (cs.flags & ArrowCABI::ARROW_FLAG_DICTIONARY_ORDERED) != 0
         base_dt = DataType.dictionary(idx_dt, val_field.data_type)
         dt = dict_ordered ? DataType.new(TypeKind::Dictionary, child_types: base_dt.child_types, keys_sorted: true) : base_dt
         wire = WireFieldInfo.new(dt, dictionary: val_wire)
-      elsif fmt == "+l"
+      elsif fp[0] == '+'.ord.to_u8 && fp[2] == 0_u8 && fp[1] == 'l'.ord.to_u8
         raise SchemaError.new("Arrow List schema must have 1 child, got #{cs.n_children}") unless cs.n_children == 1
         raise SchemaError.new("Arrow List schema has null children pointer") if cs.children.null? || cs.children[0].null?
         elem, elem_wire = import_field_with_wire(cs.children[0], "item")
         dt = DataType.list(elem.data_type, elem.name)
         wire = WireFieldInfo.new(dt, children: [elem_wire])
-      elsif fmt == "+s"
+      elsif fp[0] == '+'.ord.to_u8 && fp[2] == 0_u8 && fp[1] == 's'.ord.to_u8
         nc = cs.n_children.to_i32
         raise SchemaError.new("Arrow Struct schema has null children pointer") if nc > 0 && cs.children.null?
         fields = Array({String, DataType}).new(nc)
@@ -1142,7 +1364,7 @@ module Arrow
         end
         dt = DataType.struct_type(fields)
         wire = WireFieldInfo.new(dt, children: child_wires)
-      elsif fmt == "+m"
+      elsif fp[0] == '+'.ord.to_u8 && fp[2] == 0_u8 && fp[1] == 'm'.ord.to_u8
         raise SchemaError.new("Arrow Map schema must have 1 entries child, got #{cs.n_children}") unless cs.n_children == 1
         raise SchemaError.new("Arrow Map schema has null children pointer") if cs.children.null? || cs.children[0].null?
         entries_schema = cs.children[0].value
@@ -1166,14 +1388,7 @@ module Arrow
         entries_wire = WireFieldInfo.new(entries_dt, children: [k_wire, v_wire])
         wire = WireFieldInfo.new(dt, children: [entries_wire])
       else
-        dt = data_type_from_format(fmt)
-        sk = case fmt
-             when "u" then WireStringKind::Utf8
-             when "U" then WireStringKind::LargeUtf8
-             when "z" then WireStringKind::Binary
-             when "Z" then WireStringKind::LargeBinary
-             else          WireStringKind::Default
-             end
+        dt, sk = parse_format_cstr(cs.format)
         wire = WireFieldInfo.new(dt, string_kind: sk)
       end
 
@@ -1184,25 +1399,28 @@ module Arrow
       c_schema : Pointer(ArrowCABI::ArrowSchema),
     ) : {Schema, Array(WireFieldInfo)}
       raise SchemaError.new("Null ArrowSchema pointer") if c_schema.null?
-      raise SchemaError.new("ArrowSchema has null format pointer") if c_schema.value.format.null?
-      fmt = String.new(c_schema.value.format)
-      raise SchemaError.new("Expected Arrow struct schema ('+s'), got #{fmt.inspect}") unless fmt == "+s"
-      if c_schema.value.n_children < 0 || c_schema.value.n_children > Int32::MAX
-        raise SchemaError.new("Invalid ArrowSchema n_children: #{c_schema.value.n_children}")
+      cs = c_schema.value
+      raise SchemaError.new("ArrowSchema has null format pointer") if cs.format.null?
+      fp = cs.format.as(Pointer(UInt8))
+      unless fp[0] == '+'.ord.to_u8 && fp[1] == 's'.ord.to_u8 && fp[2] == 0_u8
+        raise SchemaError.new("Expected Arrow struct schema ('+s'), got #{String.new(cs.format).inspect}")
+      end
+      if cs.n_children < 0 || cs.n_children > Int32::MAX
+        raise SchemaError.new("Invalid ArrowSchema n_children: #{cs.n_children}")
       end
 
-      n = c_schema.value.n_children.to_i32
-      raise SchemaError.new("ArrowSchema has null children pointer for #{n} children") if n > 0 && c_schema.value.children.null?
+      n = cs.n_children.to_i32
+      raise SchemaError.new("ArrowSchema has null children pointer for #{n} children") if n > 0 && cs.children.null?
       fields = Array(Field).new(n)
       wires = Array(WireFieldInfo).new(n)
       n.times do |i|
-        raise SchemaError.new("ArrowSchema child #{i} is null") if c_schema.value.children[i].null?
-        f, w = import_field_with_wire(c_schema.value.children[i], "col_#{i}")
+        raise SchemaError.new("ArrowSchema child #{i} is null") if cs.children[i].null?
+        f, w = import_field_with_wire(cs.children[i], "col_#{i}")
         fields << f
         wires << w
       end
-      metadata = decode_metadata(c_schema.value.metadata)
-      {Schema.new(fields, metadata), wires}
+      metadata = cs.metadata.null? ? nil : decode_metadata(cs.metadata)
+      {Schema.new(owned_fields: fields, metadata: metadata), wires}
     end
 
     private def read_stream_schema_with_wire(
@@ -1394,6 +1612,26 @@ module Arrow
       pool : MemoryPool,
     ) : ColumnArray
       raise SchemaError.new("Null ArrowArray pointer") if c_array.null?
+
+      # Zero-copy fast path for unmodified Crystal-exported ArrowArrays on the same MemoryPool.
+      # Retains the underlying refcounted ColumnArray directly so releasing the C struct still
+      # clears live_export_pins while keeping the imported handle valid with zero buffer copies.
+      if c_array.value.release.pointer == @@array_release_cb.pointer && !c_array.value.private_data.null?
+        pin_id = c_array.value.private_data.address
+        pin = @@pin_mutex.synchronize { @@array_pins[pin_id]? }
+        if pin && (orig = pin.owned_array)
+          if orig.length.to_i64 == c_array.value.length &&
+             pin.exported_offset == c_array.value.offset &&
+             pin.buffer_ptrs == c_array.value.buffers &&
+             orig.data_type == dt
+            orig_pool = infer_array_pool(orig)
+            if orig_pool.nil? || orig_pool.same?(pool)
+              return orig.retain
+            end
+          end
+        end
+      end
+
       raw_len = c_array.value.length
       raw_off = c_array.value.offset
       raw_nb = c_array.value.n_buffers
@@ -1777,7 +2015,7 @@ module Arrow
 
         bufs = alloc_c_array(Pointer(Void), 1)
         bufs[0] = Pointer(Void).null
-        pin_id = register_array_pin(ArrayExportPin.new([] of ColumnArray, bufs, child_ptrs, child_structs, n))
+        pin_id = register_array_pin(ArrayExportPin.new(nil, bufs, child_ptrs, child_structs, n))
 
         arr = ArrowCABI::ArrowArray.new
         arr.length = batch.row_count.to_i64
@@ -1788,7 +2026,7 @@ module Arrow
         arr.n_children = n.to_i64
         arr.children = child_ptrs
         arr.dictionary = Pointer(ArrowCABI::ArrowArray).null
-        arr.release = ->(ptr : ArrowCABI::ArrowArray*) { CDataInterface.release_array_cb(ptr) }
+        arr.release = @@array_release_cb
         arr.private_data = Pointer(Void).new(pin_id)
         arr
       rescue ex
@@ -1805,9 +2043,9 @@ module Arrow
       validity : ValidityBitmap?,
       elem_bytes : Int64,
       arr : Pointer(ArrowCABI::ArrowArray),
-      owned_buffers : Array(AlignedBuffer),
-    ) : Pointer(Void*)
+    ) : {Pointer(Void*), Array(AlignedBuffer)?}
       bufs = alloc_c_array(Pointer(Void), 2)
+      owned_buffers : Array(AlignedBuffer)? = nil
       begin
         if v = validity
           bit_off = v.bit_offset.to_i64
@@ -1823,7 +2061,7 @@ module Arrow
             arr.value.offset = bit_off
           else
             repacked = repack_bitmap_to_zero_offset(v)
-            owned_buffers << repacked
+            owned_buffers = [repacked]
             bufs[0] = repacked.data_ptr.as(Void*)
             bufs[1] = values.data_ptr.as(Void*)
             arr.value.offset = 0_i64
@@ -1835,8 +2073,9 @@ module Arrow
         end
         arr.value.n_buffers = 2_i64
         arr.value.buffers = bufs
-        bufs
+        {bufs, owned_buffers}
       rescue ex
+        owned_buffers.try(&.each(&.release))
         AlignedLibC.free(bufs.as(Void*)) unless bufs.null?
         raise ex
       end
@@ -1905,9 +2144,9 @@ module Arrow
       list_offset : Int32,
       validity : ValidityBitmap?,
       arr : Pointer(ArrowCABI::ArrowArray),
-      owned_buffers : Array(AlignedBuffer),
-    ) : Pointer(Void*)
+    ) : {Pointer(Void*), Array(AlignedBuffer)?}
       bufs = alloc_c_array(Pointer(Void), 2)
+      owned_buffers : Array(AlignedBuffer)? = nil
       begin
         if v = validity
           if v.bit_offset == list_offset
@@ -1916,7 +2155,7 @@ module Arrow
             arr.value.offset = list_offset.to_i64
           else
             repacked = repack_bitmap_to_zero_offset(v)
-            owned_buffers << repacked
+            owned_buffers = [repacked]
             bufs[0] = repacked.data_ptr.as(Void*)
             bufs[1] = (offsets.as_ptr(Int32) + list_offset).as(Void*)
             arr.value.offset = 0_i64
@@ -1928,8 +2167,9 @@ module Arrow
         end
         arr.value.n_buffers = 2_i64
         arr.value.buffers = bufs
-        bufs
+        {bufs, owned_buffers}
       rescue ex
+        owned_buffers.try(&.each(&.release))
         AlignedLibC.free(bufs.as(Void*)) unless bufs.null?
         raise ex
       end
@@ -2282,9 +2522,8 @@ module Arrow
 
     private def dup_cstr(str : String) : Pointer(UInt8)
       sz = str.bytesize + 1
-      raw = Pointer(Void).null
-      rc = AlignedLibC.posix_memalign(pointerof(raw), 8_u64, Math.max(8, sz).to_u64)
-      raise Error.new("posix_memalign failed for C string") unless rc == 0
+      raw = LibC.malloc(sz.to_u64)
+      raise Error.new("malloc failed for C string") if raw.null?
       ptr = raw.as(Pointer(UInt8))
       AlignedLibC.memcpy(ptr.as(Void*), str.to_unsafe.as(Void*), str.bytesize.to_u64) if str.bytesize > 0
       ptr[str.bytesize] = 0_u8
@@ -2295,9 +2534,8 @@ module Arrow
     private def try_dup_cstr(str : String) : Pointer(UInt8)
       begin
         sz = str.bytesize + 1
-        raw = Pointer(Void).null
-        rc = AlignedLibC.posix_memalign(pointerof(raw), 8_u64, Math.max(8, sz).to_u64)
-        return Pointer(UInt8).null unless rc == 0
+        raw = LibC.malloc(sz.to_u64)
+        return Pointer(UInt8).null if raw.null?
         ptr = raw.as(Pointer(UInt8))
         AlignedLibC.memcpy(ptr.as(Void*), str.to_unsafe.as(Void*), str.bytesize.to_u64) if str.bytesize > 0
         ptr[str.bytesize] = 0_u8
@@ -2309,11 +2547,10 @@ module Arrow
 
     private def alloc_c_array(type : T.class, count : Int32) : Pointer(T) forall T
       return Pointer(T).null if count <= 0
-      bytes = Math.max(8, count * sizeof(T))
-      raw = Pointer(Void).null
-      rc = AlignedLibC.posix_memalign(pointerof(raw), 8_u64, bytes.to_u64)
-      raise Error.new("posix_memalign failed for C array") unless rc == 0
-      AlignedLibC.memset(raw, 0, bytes.to_u64)
+      bytes = count.to_u64 * sizeof(T).to_u64
+      raw = LibC.malloc(bytes)
+      raise Error.new("malloc failed for C array") if raw.null?
+      AlignedLibC.memset(raw, 0, bytes)
       raw.as(Pointer(T))
     end
   end
