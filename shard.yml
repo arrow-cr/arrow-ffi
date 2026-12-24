@@ -1,6 +1,5 @@
 name: arrow-ffi
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -15,6 +14,10 @@ dependencies:
   arrow-select:
     github: arrow-cr/arrow-select
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-ffi
+repository: https://github.com/arrow-cr/arrow-ffi
+documentation: https://arrow-cr.github.io/arrow-ffi
 
 crystal: '>= 1.22.0'
 license: MIT
