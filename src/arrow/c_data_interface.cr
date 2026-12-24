@@ -6,12 +6,16 @@ require "arrow-select"
 module Arrow
   # Official Apache Arrow C Data Interface & C Stream Interface ABI structs
   # (`ArrowSchema`, `ArrowArray`, `ArrowArrayStream`).
-  # Enables zero-copy FFI interchange with DuckDB, Arrow C++, Polars, and Prism.
+  # Enables zero-copy FFI interchange with DuckDB, Arrow C++, Polars, and PyArrow.
   lib ArrowCABI
+    # Flag bit indicating that dictionary values are ordered.
     ARROW_FLAG_DICTIONARY_ORDERED = 1_i64
-    ARROW_FLAG_NULLABLE           = 2_i64
-    ARROW_FLAG_MAP_KEYS_SORTED    = 4_i64
+    # Flag bit indicating that a field permits null values.
+    ARROW_FLAG_NULLABLE = 2_i64
+    # Flag bit indicating that map keys are sorted.
+    ARROW_FLAG_MAP_KEYS_SORTED = 4_i64
 
+    # C ABI layout for an Apache Arrow schema or field descriptor.
     struct ArrowSchema
       format : LibC::Char*
       name : LibC::Char*
@@ -24,6 +28,7 @@ module Arrow
       private_data : Void*
     end
 
+    # C ABI layout for an Apache Arrow columnar array or struct batch.
     struct ArrowArray
       length : Int64
       null_count : Int64
@@ -37,6 +42,7 @@ module Arrow
       private_data : Void*
     end
 
+    # C ABI layout for an Apache Arrow pull-based `ArrowArrayStream`.
     struct ArrowArrayStream
       get_schema : (ArrowArrayStream*, ArrowSchema* -> Int32)
       get_next : (ArrowArrayStream*, ArrowArray* -> Int32)
@@ -51,6 +57,19 @@ module Arrow
   # Exported buffers point directly at Arrow's 64-byte aligned off-GC memory
   # (zero data copies!). Retained handles are kept alive in a thread-safe pin
   # table until the consumer invokes the Arrow C `release` callback.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.int64, nullable: false)])
+  # batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
+  # c_schema, c_array = Arrow::CDataInterface.export_batch(batch, pool: pool)
+  # roundtrip = Arrow::CDataInterface.import_batch(pointerof(c_schema), pointerof(c_array), pool: pool)
+  # roundtrip.row_count # => 2
+  # Arrow::CDataInterface.release_array(pointerof(c_array))
+  # Arrow::CDataInterface.release_schema(pointerof(c_schema))
+  # roundtrip.release
+  # batch.release
+  # ```
   module CDataInterface
     extend self
 
@@ -231,6 +250,8 @@ module Arrow
     @@schema_release_cb : (ArrowCABI::ArrowSchema* -> Void) = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.release_schema_cb(ptr) }
     @@schema_noop_release_cb : (ArrowCABI::ArrowSchema* -> Void) = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.noop_release_schema_cb(ptr) }
 
+    # Returns the total number of live exported schema, array, and stream pins
+    # currently awaiting C `release` callbacks.
     def live_export_pins : Int32
       @@pin_mutex.synchronize { @@array_pins.size + @@schema_pins.size + @@stream_pins.size }
     end
@@ -279,6 +300,7 @@ module Arrow
     # ------------------------------------------------------------------
     # Format Strings
     # ------------------------------------------------------------------
+    # Returns the Arrow C Data Interface format string (e.g. `"l"`, `"vu"`, `"d:18,2"`, `"+s"`) for `dt`.
     def format_for(dt : DataType) : String
       case dt.kind
       when .null?        then "n"
@@ -331,6 +353,7 @@ module Arrow
       end
     end
 
+    # Parses an Arrow C Data Interface format string into the corresponding `Arrow::DataType`.
     def data_type_from_format(fmt : String) : DataType
       case fmt
       when "n"            then DataType.null
@@ -395,6 +418,8 @@ module Arrow
     # (Official Arrow C Data Interface binary format:
     #  int32 num_pairs, then num_pairs x [int32 klen, kbytes, int32 vlen, vbytes])
     # ------------------------------------------------------------------
+    # Encodes key-value field/schema metadata into the Arrow C Data Interface
+    # binary length-prefixed format (returns a null pointer when `metadata` is empty or `nil`).
     def encode_metadata(metadata : Hash(String, String)?) : Pointer(UInt8)
       return Pointer(UInt8).null if metadata.nil? || metadata.empty?
 
@@ -433,6 +458,8 @@ module Arrow
       ptr
     end
 
+    # Decodes an Arrow C Data Interface binary metadata buffer into a `Hash(String, String)`,
+    # returning `nil` for a null pointer or empty metadata.
     def decode_metadata(ptr : LibC::Char*) : Hash(String, String)?
       return nil if ptr.null?
 
@@ -546,6 +573,8 @@ module Arrow
     # ------------------------------------------------------------------
     # Schema Export & Import
     # ------------------------------------------------------------------
+    # Exports a single `Arrow::Field` as a C ABI `ArrowCABI::ArrowSchema`.
+    # Caller must invoke `release_schema` once finished.
     def export_field(field : Field) : ArrowCABI::ArrowSchema
       dt = field.data_type
       static_fmt = static_format_cstr(dt)
@@ -642,6 +671,8 @@ module Arrow
       s
     end
 
+    # Exports an `Arrow::Schema` as a top-level `"+s"` struct `ArrowCABI::ArrowSchema`.
+    # Caller must invoke `release_schema` once finished.
     def export_schema(schema : Schema) : ArrowCABI::ArrowSchema
       n = schema.size
       fields_ptr = schema.fields.to_unsafe
@@ -745,11 +776,13 @@ module Arrow
       s
     end
 
+    # Imports a single `ArrowCABI::ArrowSchema*` into an `Arrow::Field`.
     def import_field(c_schema : Pointer(ArrowCABI::ArrowSchema), fallback_name : String = "") : Field
       field, _ = import_field_with_wire(c_schema, fallback_name)
       field
     end
 
+    # Imports a top-level `"+s"` struct `ArrowCABI::ArrowSchema*` into an `Arrow::Schema`.
     def import_schema(c_schema : Pointer(ArrowCABI::ArrowSchema)) : Schema
       raise SchemaError.new("Null ArrowSchema pointer") if c_schema.null?
       cs = c_schema.value
@@ -777,6 +810,7 @@ module Arrow
       Schema.new(owned_fields: fields, metadata: metadata)
     end
 
+    # Invokes the C `release` callback on `c_schema` if non-null and unreleased.
     def release_schema(c_schema : Pointer(ArrowCABI::ArrowSchema)) : Nil
       return if c_schema.null?
       cb = c_schema.value.release
@@ -787,6 +821,8 @@ module Arrow
     # ------------------------------------------------------------------
     # Array & RecordBatch Zero-Copy Export / Import
     # ------------------------------------------------------------------
+    # Exports a single `ColumnArray` as a zero-copy `ArrowCABI::ArrowArray`.
+    # Caller must invoke `release_array` once finished.
     def export_array(array : ColumnArray, pool : MemoryPool? = nil) : ArrowCABI::ArrowArray
       if array.is_a?(ConstantArray)
         target_pool = pool || infer_array_pool(array.value) || MemoryPool.default
@@ -989,6 +1025,7 @@ module Arrow
       import_batch_with_wire(schema, wire_cols, c_array, pool)
     end
 
+    # Imports a struct `ArrowArray*` using a pre-imported Crystal `Schema`.
     def import_batch_with_schema(
       schema : Schema,
       c_array : Pointer(ArrowCABI::ArrowArray),
@@ -1008,6 +1045,7 @@ module Arrow
       import_array_with_wire(c_array, wire.data_type, wire, pool)
     end
 
+    # Imports an `ArrowArray*` given an explicit Crystal `DataType`.
     def import_array(
       c_array : Pointer(ArrowCABI::ArrowArray),
       dt : DataType,
@@ -1016,6 +1054,7 @@ module Arrow
       import_array_with_wire(c_array, dt, nil, pool)
     end
 
+    # Invokes the C `release` callback on `c_array` if non-null and unreleased.
     def release_array(c_array : Pointer(ArrowCABI::ArrowArray)) : Nil
       return if c_array.null?
       cb = c_array.value.release
@@ -1127,6 +1166,7 @@ module Arrow
       end
     end
 
+    # Invokes the C `release` callback on `c_stream` and clears any tracked wire schema state.
     def release_stream(c_stream : Pointer(ArrowCABI::ArrowArrayStream)) : Nil
       return if c_stream.null?
       key = {c_stream.address, c_stream.value.private_data.address}
