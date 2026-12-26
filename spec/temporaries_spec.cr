@@ -37,12 +37,21 @@ describe "Arrow::CDataInterface with temporary batches" do
     it "lends and takes over memory (#{strings})" do
       pool = Arrow::MemoryPool.new
       batch = Temporary.batch(pool)
-      Arrow::EagerGC.run do
-        batch.columns.each_with_index do |column, i|
-          Temporary.import(pool, strings)[i].value_equal?(column, ignore_labels: true).should be_true
+      begin
+        Arrow::EagerGC.run do
+          batch.columns.each_with_index do |column, i|
+            imported = Temporary.import(pool, strings)
+            begin
+              imported[i].value_equal?(column, ignore_labels: true).should be_true
+            ensure
+              imported.each(&.release)
+            end
+          end
         end
+        Arrow.keep_alive(batch)
+      ensure
+        batch.release
       end
-      Arrow.keep_alive(batch)
     end
   end
 end
