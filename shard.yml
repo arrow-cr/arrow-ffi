@@ -1,5 +1,5 @@
 name: arrow-ffi
-version: 1.0.1
+version: 1.0.2
 authors:
   - Stephen Belanger
 
@@ -10,10 +10,10 @@ description: |
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-select:
     github: arrow-cr/arrow-select
-    version: ~> 1.0.0
+    version: ~> 1.0.2
 
 homepage: https://github.com/arrow-cr/arrow-ffi
 repository: https://github.com/arrow-cr/arrow-ffi

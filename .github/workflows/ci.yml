@@ -44,3 +44,7 @@ jobs:
 
       - name: Run crystal spec (--release)
         run: crystal spec --release --verbose
+
+      - name: Run crystal spec (--release -Darrow_gc_stress)
+        if: matrix.os == 'ubuntu-latest'
+        run: crystal spec --release -Darrow_gc_stress --verbose
