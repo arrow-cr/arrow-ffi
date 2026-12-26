@@ -2,6 +2,7 @@ require "sync"
 
 require "arrow-array"
 require "arrow-select"
+require "./c_data_interface/*"
 
 module Arrow
   # Official Apache Arrow C Data Interface & C Stream Interface ABI structs
@@ -58,6 +59,11 @@ module Arrow
   # (zero data copies!). Retained handles are kept alive in a thread-safe pin
   # table until the consumer invokes the Arrow C `release` callback.
   #
+  # Imports borrow the producer's memory when they own the `ArrowArray`: always for
+  # streams, and for single arrays and batches with `move: true`. The producer's `release`
+  # then runs once the last imported array using its memory is released. Small buffers,
+  # validity, booleans and anything whose layout differs from Arrow's own are copied.
+  #
   # ```
   # pool = Arrow::MemoryPool.new
   # schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.int64, nullable: false)])
@@ -73,30 +79,43 @@ module Arrow
   module CDataInterface
     extend self
 
-    private enum WireStringKind : UInt8
+    # How strings and binary values are exported.
+    enum StringLayout : UInt8
+      # As Arrow has them: `Utf8View` and `BinaryView`, without copying.
+      Views
+      # As `Utf8` and `Binary`, for consumers that do not know views. Copies the values, of
+      # which one array can hold no more than 2 GiB.
+      Offsets
+      # As `LargeUtf8` and `LargeBinary`, whose 64-bit offsets set no such limit.
+      LargeOffsets
+    end
+
+    private enum WireLayout : UInt8
       Default
       Utf8
       LargeUtf8
       Binary
       LargeBinary
+      LargeList
+      LargeListView
     end
 
     # Preserves exact C wire-format distinctions (e.g. `"u"`/`"U"`/`"z"`/`"Z"` vs `"vu"`/`"vz"`,
-    # and narrow dictionary index widths) across schema-driven imports without modifying `DataType`.
+    # 64-bit list offsets, and narrow dictionary index widths) across schema-driven imports without modifying `DataType`.
     private class WireFieldInfo
       getter data_type : DataType
-      getter string_kind : WireStringKind
+      getter layout : WireLayout
       getter children : Array(WireFieldInfo)?
       getter dictionary : WireFieldInfo?
       getter? needs_wire_tracking : Bool
 
       def initialize(
         @data_type : DataType,
-        @string_kind : WireStringKind = WireStringKind::Default,
+        @layout : WireLayout = WireLayout::Default,
         @children : Array(WireFieldInfo)? = nil,
         @dictionary : WireFieldInfo? = nil,
       )
-        needs = !@string_kind.default? ||
+        needs = !@layout.default? ||
                 (@data_type.dictionary? && !@data_type.dict_index_type.kind.int32?)
         if !needs && (d = @dictionary)
           needs = d.needs_wire_tracking?
@@ -143,7 +162,9 @@ module Arrow
 
     # Holds allocated C strings, metadata, dictionary, and child arrays for an exported `ArrowSchema`.
     # When `arena_ptr` is non-null, child structs, child pointers, and simple leaf field names
-    # are packed into a single contiguous off-GC allocation freed in one `free` call.
+    # are packed into a single contiguous off-GC allocation. It starts with a reference count
+    # held by the parent and every leaf child, because consumers may move children out and
+    # keep them after releasing the parent.
     private class SchemaExportPin
       getter format_cstr : Pointer(UInt8)
       getter name_cstr : Pointer(UInt8)
@@ -173,7 +194,11 @@ module Arrow
         AlignedLibC.free(@name_cstr.as(Void*)) unless @name_cstr.null?
         AlignedLibC.free(@metadata_buf.as(Void*)) unless @metadata_buf.null?
         if !@arena_ptr.null?
-          AlignedLibC.free(@arena_ptr.as(Void*))
+          @child_count.times do |i|
+            child = @child_structs + i
+            CDataInterface.release_schema_leaf_cb(child) if child.value.private_data == @arena_ptr.as(Void*)
+          end
+          CDataInterface.unref_schema_arena(@arena_ptr)
         else
           AlignedLibC.free(@child_ptrs.as(Void*)) unless @child_ptrs.null?
           AlignedLibC.free(@child_structs.as(Void*)) unless @child_structs.null?
@@ -186,6 +211,7 @@ module Arrow
     private class StreamExportPin
       getter schema : Schema
       getter pool : MemoryPool
+      getter strings : StringLayout
       getter last_error_cstr : Pointer(UInt8)
 
       @batches : Array(RecordBatch)?
@@ -195,6 +221,7 @@ module Arrow
       def initialize(
         @schema : Schema,
         @pool : MemoryPool,
+        @strings : StringLayout,
         @batches : Array(RecordBatch)? = nil,
         @producer : Proc(RecordBatch?)? = nil,
       )
@@ -248,11 +275,39 @@ module Arrow
 
     @@array_release_cb : (ArrowCABI::ArrowArray* -> Void) = ->(ptr : ArrowCABI::ArrowArray*) { CDataInterface.release_array_cb(ptr) }
     @@schema_release_cb : (ArrowCABI::ArrowSchema* -> Void) = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.release_schema_cb(ptr) }
-    @@schema_noop_release_cb : (ArrowCABI::ArrowSchema* -> Void) = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.noop_release_schema_cb(ptr) }
+    @@schema_leaf_release_cb : (ArrowCABI::ArrowSchema* -> Void) = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.release_schema_leaf_cb(ptr) }
+
+    # Bytes reserved for the reference count at the start of a schema arena.
+    private SCHEMA_ARENA_HEADER = 16_i64
+
+    private enum PinKind : UInt8
+      Array
+      Schema
+      Stream
+      Import
+    end
+
+    # A release requested by a finalizer or by a thread unknown to Crystal, kept outside
+    # the GC heap.
+    private struct DeferredRelease
+      getter kind : PinKind
+      # Zero for an import, whose `ForeignOwner` starts with this struct.
+      getter pin_id : UInt64
+      getter next_address : UInt64
+
+      def initialize(@kind : PinKind, @pin_id : UInt64, @next_address : UInt64)
+      end
+    end
+
+    # Address of the newest `DeferredRelease`, or 0.
+    @@deferred_releases = Atomic(UInt64).new(0_u64)
+    # Held while performing them, so that others can wait until all are done.
+    @@drain_lock = Sync::Mutex.new(:reentrant)
 
     # Returns the total number of live exported schema, array, and stream pins
     # currently awaiting C `release` callbacks.
     def live_export_pins : Int32
+      settle_deferred_releases
       @@pin_mutex.synchronize { @@array_pins.size + @@schema_pins.size + @@stream_pins.size }
     end
 
@@ -268,6 +323,7 @@ module Arrow
     # Subsequent invocations of `release_array`/`release_schema`/`release_stream` on
     # previously exported C structs remain safe no-ops because pin lookup returns `nil`.
     def release_all_pins : Int32
+      settle_deferred_releases
       array_pins = [] of ArrayExportPin
       schema_pins = [] of SchemaExportPin
       stream_pins = [] of StreamExportPin
@@ -317,25 +373,20 @@ module Arrow
       when .float64?     then "g"
       when .utf8_view?   then "vu"
       when .binary_view? then "vz"
+      when .float16?     then "e"
       when .date32?      then "tdD"
+      when .date64?      then "tdm"
+      when .time32?, .time64?
+        "tt#{unit_letter(dt)}"
       when .timestamp?
-        unit = case (dt.time_unit || TimeUnit::Nanosecond)
-               when .second?      then "s"
-               when .millisecond? then "m"
-               when .microsecond? then "u"
-               else                    "n"
-               end
-        "ts#{unit}:#{dt.timezone || ""}"
+        "ts#{unit_letter(dt)}:#{dt.timezone}"
       when .duration?
-        unit = case (dt.time_unit || TimeUnit::Nanosecond)
-               when .second?      then "s"
-               when .millisecond? then "m"
-               when .microsecond? then "u"
-               else                    "n"
-               end
-        "tD#{unit}"
+        "tD#{unit_letter(dt)}"
       when .decimal128?
         "d:#{dt.decimal_precision},#{dt.decimal_scale}"
+      when .decimal32?, .decimal64?, .decimal256?
+        "d:#{dt.decimal_precision},#{dt.decimal_scale},#{dt.primitive_byte_width.not_nil! * 8}"
+      when .fixed_size_binary? then "w:#{dt.fixed_byte_width}"
       when .interval?
         case (dt.interval_unit || IntervalUnit::MonthDayNano)
         when .year_month?     then "tiM"
@@ -343,9 +394,14 @@ module Arrow
         when .month_day_nano? then "tin"
         else                       "tin"
         end
-      when .list?   then "+l"
-      when .struct? then "+s"
-      when .map?    then "+m"
+      when .list?            then "+l"
+      when .list_view?       then "+vl"
+      when .fixed_size_list? then "+w:#{dt.fixed_list_size}"
+      when .struct?          then "+s"
+      when .map?             then "+m"
+      when .run_end_encoded? then "+r"
+      when .union?
+        "+#{dt.union_mode.try(&.dense?) ? "ud" : "us"}:#{dt.union_type_ids.try(&.join(','))}"
       when .dictionary?
         format_for(dt.dict_index_type)
       else
@@ -353,7 +409,27 @@ module Arrow
       end
     end
 
-    # Parses an Arrow C Data Interface format string into the corresponding `Arrow::DataType`.
+    private def unit_letter(dt : DataType) : Char
+      case dt.time_unit || TimeUnit::Nanosecond
+      in .second?      then 's'
+      in .millisecond? then 'm'
+      in .microsecond? then 'u'
+      in .nanosecond?  then 'n'
+      end
+    end
+
+    private def unit_from_format(fmt : String) : TimeUnit
+      case fmt.byte_at(2)
+      when 's'.ord then TimeUnit::Second
+      when 'm'.ord then TimeUnit::Millisecond
+      when 'u'.ord then TimeUnit::Microsecond
+      when 'n'.ord then TimeUnit::Nanosecond
+      else              raise UnsupportedError.new("Unknown time unit in Arrow format #{fmt.inspect}")
+      end
+    end
+
+    # Parses the format string of a type without children into its `Arrow::DataType`.
+    # Raises `UnsupportedError` for formats of nested types, which need their children.
     def data_type_from_format(fmt : String) : DataType
       case fmt
       when "n"            then DataType.null
@@ -368,49 +444,49 @@ module Arrow
       when "L"            then DataType.uint64
       when "f"            then DataType.float32
       when "g"            then DataType.float64
+      when "e"            then DataType.float16
       when "vu", "u", "U" then DataType.utf8_view
       when "vz", "z", "Z" then DataType.binary_view
       when "tdD"          then DataType.date32
+      when "tdm"          then DataType.date64
       when "tiM"          then DataType.interval(IntervalUnit::YearMonth)
       when "tiD"          then DataType.interval(IntervalUnit::DayTime)
       when "tin"          then DataType.interval(IntervalUnit::MonthDayNano)
       else
-        if fmt.starts_with?("ts") && fmt.bytesize >= 4 && fmt.byte_at(3) == ':'.ord.to_u8
-          unit = case fmt.byte_at(2)
-                 when 's'.ord.to_u8 then TimeUnit::Second
-                 when 'm'.ord.to_u8 then TimeUnit::Millisecond
-                 when 'u'.ord.to_u8 then TimeUnit::Microsecond
-                 when 'n'.ord.to_u8 then TimeUnit::Nanosecond
-                 else                    raise UnsupportedError.new("Unknown Arrow timestamp format #{fmt.inspect}")
-                 end
-          tz = fmt.bytesize > 4 ? fmt.byte_slice(4) : nil
-          DataType.timestamp(unit, tz)
+        if fmt.starts_with?("ts") && fmt.bytesize >= 4 && fmt.byte_at(3) == ':'.ord
+          DataType.timestamp(unit_from_format(fmt), fmt.bytesize > 4 ? fmt.byte_slice(4) : nil)
+        elsif fmt.starts_with?("tt") && fmt.bytesize == 3
+          DataType.time(unit_from_format(fmt))
         elsif fmt.starts_with?("tD") && fmt.bytesize == 3
-          unit = case fmt.byte_at(2)
-                 when 's'.ord.to_u8 then TimeUnit::Second
-                 when 'm'.ord.to_u8 then TimeUnit::Millisecond
-                 when 'u'.ord.to_u8 then TimeUnit::Microsecond
-                 when 'n'.ord.to_u8 then TimeUnit::Nanosecond
-                 else                    raise UnsupportedError.new("Unknown Arrow duration format #{fmt.inspect}")
-                 end
-          DataType.duration(unit)
+          DataType.duration(unit_from_format(fmt))
         elsif fmt.starts_with?("d:")
-          parts = fmt.byte_slice(2).split(',')
-          if parts.size == 2 || (parts.size == 3 && parts[2] == "128")
-            prec = parts[0].to_i32?
-            scale = parts[1].to_i32?
-            if prec && scale
-              DataType.decimal128(prec, scale)
-            else
-              raise UnsupportedError.new("Invalid Arrow decimal format #{fmt.inspect}")
-            end
-          else
-            raise UnsupportedError.new("Unsupported Arrow decimal format #{fmt.inspect}")
-          end
+          decimal_from_format(fmt)
+        elsif fmt.starts_with?("w:")
+          width = fmt.byte_slice(2).to_i32?
+          raise UnsupportedError.new("Invalid Arrow FixedSizeBinary format #{fmt.inspect}") if width.nil? || width < 0
+          DataType.fixed_size_binary(width)
         else
           raise UnsupportedError.new("Unsupported Arrow C Data Interface format #{fmt.inspect}")
         end
       end
+    end
+
+    private def decimal_from_format(fmt : String) : DataType
+      parts = fmt.byte_slice(2).split(',').map(&.to_i32?)
+      precision, scale, width = parts[0]?, parts[1]?, parts.size == 2 ? 128 : parts[2]?
+      if precision && scale && parts.size <= 3
+        begin
+          case width
+          when  32 then return DataType.decimal32(precision, scale)
+          when  64 then return DataType.decimal64(precision, scale)
+          when 128 then return DataType.decimal128(precision, scale)
+          when 256 then return DataType.decimal256(precision, scale)
+          end
+        rescue ex : ::ArgumentError
+          raise SchemaError.new("Invalid Arrow decimal format #{fmt.inspect}: #{ex.message}", cause: ex)
+        end
+      end
+      raise UnsupportedError.new("Unsupported Arrow decimal format #{fmt.inspect}")
     end
 
     # ------------------------------------------------------------------
@@ -469,7 +545,7 @@ module Arrow
       raise SchemaError.new("Invalid Arrow metadata pair count: #{num_pairs}") if num_pairs < 0
       return nil if num_pairs == 0
 
-      result = Hash(String, String).new(initial_capacity: num_pairs)
+      result = {} of String => String
       pos = 4_i64
       num_pairs.times do
         klen = 0_i32
@@ -494,23 +570,35 @@ module Arrow
     # Returns a static compile-time null-terminated C string pointer for constant
     # Arrow C Data Interface format strings, or `nil` for parameterized types.
     @[AlwaysInline]
-    private def static_format_cstr(dt : DataType) : Pointer(UInt8)?
+    private def static_format_cstr(dt : DataType, strings : StringLayout) : Pointer(UInt8)?
       case dt.kind
-      when .null?        then "n".to_unsafe
-      when .boolean?     then "b".to_unsafe
-      when .int8?        then "c".to_unsafe
-      when .int16?       then "s".to_unsafe
-      when .int32?       then "i".to_unsafe
-      when .int64?       then "l".to_unsafe
-      when .uint8?       then "C".to_unsafe
-      when .uint16?      then "S".to_unsafe
-      when .uint32?      then "I".to_unsafe
-      when .uint64?      then "L".to_unsafe
-      when .float32?     then "f".to_unsafe
-      when .float64?     then "g".to_unsafe
-      when .utf8_view?   then "vu".to_unsafe
-      when .binary_view? then "vz".to_unsafe
-      when .date32?      then "tdD".to_unsafe
+      when .null?    then "n".to_unsafe
+      when .boolean? then "b".to_unsafe
+      when .int8?    then "c".to_unsafe
+      when .int16?   then "s".to_unsafe
+      when .int32?   then "i".to_unsafe
+      when .int64?   then "l".to_unsafe
+      when .uint8?   then "C".to_unsafe
+      when .uint16?  then "S".to_unsafe
+      when .uint32?  then "I".to_unsafe
+      when .uint64?  then "L".to_unsafe
+      when .float32? then "f".to_unsafe
+      when .float64? then "g".to_unsafe
+      when .utf8_view?
+        case strings
+        in .views?         then "vu".to_unsafe
+        in .offsets?       then "u".to_unsafe
+        in .large_offsets? then "U".to_unsafe
+        end
+      when .binary_view?
+        case strings
+        in .views?         then "vz".to_unsafe
+        in .offsets?       then "z".to_unsafe
+        in .large_offsets? then "Z".to_unsafe
+        end
+      when .float16? then "e".to_unsafe
+      when .date32?  then "tdD".to_unsafe
+      when .date64?  then "tdm".to_unsafe
       when .interval?
         case (dt.interval_unit || IntervalUnit::MonthDayNano)
         when .year_month?     then "tiM".to_unsafe
@@ -518,9 +606,11 @@ module Arrow
         when .month_day_nano? then "tin".to_unsafe
         else                       "tin".to_unsafe
         end
-      when .list?   then "+l".to_unsafe
-      when .struct? then "+s".to_unsafe
-      when .map?    then "+m".to_unsafe
+      when .list?            then "+l".to_unsafe
+      when .list_view?       then "+vl".to_unsafe
+      when .struct?          then "+s".to_unsafe
+      when .map?             then "+m".to_unsafe
+      when .run_end_encoded? then "+r".to_unsafe
       else
         nil
       end
@@ -529,45 +619,46 @@ module Arrow
     # Parses a C format string directly from its null-terminated bytes without
     # allocating a Crystal `String` for standard fixed/view/nested types.
     @[AlwaysInline]
-    private def parse_format_cstr(c_fmt : LibC::Char*) : {DataType, WireStringKind}
+    private def parse_format_cstr(c_fmt : LibC::Char*) : {DataType, WireLayout}
       p = c_fmt.as(Pointer(UInt8))
       b0 = p[0]
       if b0 != 0_u8 && p[1] == 0_u8
         case b0
-        when 'n'.ord.to_u8 then return {DataType.null, WireStringKind::Default}
-        when 'b'.ord.to_u8 then return {DataType.boolean, WireStringKind::Default}
-        when 'c'.ord.to_u8 then return {DataType.int8, WireStringKind::Default}
-        when 's'.ord.to_u8 then return {DataType.int16, WireStringKind::Default}
-        when 'i'.ord.to_u8 then return {DataType.int32, WireStringKind::Default}
-        when 'l'.ord.to_u8 then return {DataType.int64, WireStringKind::Default}
-        when 'C'.ord.to_u8 then return {DataType.uint8, WireStringKind::Default}
-        when 'S'.ord.to_u8 then return {DataType.uint16, WireStringKind::Default}
-        when 'I'.ord.to_u8 then return {DataType.uint32, WireStringKind::Default}
-        when 'L'.ord.to_u8 then return {DataType.uint64, WireStringKind::Default}
-        when 'f'.ord.to_u8 then return {DataType.float32, WireStringKind::Default}
-        when 'g'.ord.to_u8 then return {DataType.float64, WireStringKind::Default}
-        when 'u'.ord.to_u8 then return {DataType.utf8_view, WireStringKind::Utf8}
-        when 'U'.ord.to_u8 then return {DataType.utf8_view, WireStringKind::LargeUtf8}
-        when 'z'.ord.to_u8 then return {DataType.binary_view, WireStringKind::Binary}
-        when 'Z'.ord.to_u8 then return {DataType.binary_view, WireStringKind::LargeBinary}
+        when 'n'.ord.to_u8 then return {DataType.null, WireLayout::Default}
+        when 'b'.ord.to_u8 then return {DataType.boolean, WireLayout::Default}
+        when 'c'.ord.to_u8 then return {DataType.int8, WireLayout::Default}
+        when 's'.ord.to_u8 then return {DataType.int16, WireLayout::Default}
+        when 'i'.ord.to_u8 then return {DataType.int32, WireLayout::Default}
+        when 'l'.ord.to_u8 then return {DataType.int64, WireLayout::Default}
+        when 'C'.ord.to_u8 then return {DataType.uint8, WireLayout::Default}
+        when 'S'.ord.to_u8 then return {DataType.uint16, WireLayout::Default}
+        when 'I'.ord.to_u8 then return {DataType.uint32, WireLayout::Default}
+        when 'L'.ord.to_u8 then return {DataType.uint64, WireLayout::Default}
+        when 'f'.ord.to_u8 then return {DataType.float32, WireLayout::Default}
+        when 'g'.ord.to_u8 then return {DataType.float64, WireLayout::Default}
+        when 'e'.ord.to_u8 then return {DataType.float16, WireLayout::Default}
+        when 'u'.ord.to_u8 then return {DataType.utf8_view, WireLayout::Utf8}
+        when 'U'.ord.to_u8 then return {DataType.utf8_view, WireLayout::LargeUtf8}
+        when 'z'.ord.to_u8 then return {DataType.binary_view, WireLayout::Binary}
+        when 'Z'.ord.to_u8 then return {DataType.binary_view, WireLayout::LargeBinary}
         end
       elsif b0 == 'v'.ord.to_u8 && p[2] == 0_u8
         if p[1] == 'u'.ord.to_u8
-          return {DataType.utf8_view, WireStringKind::Default}
+          return {DataType.utf8_view, WireLayout::Default}
         elsif p[1] == 'z'.ord.to_u8
-          return {DataType.binary_view, WireStringKind::Default}
+          return {DataType.binary_view, WireLayout::Default}
         end
       elsif b0 == 't'.ord.to_u8 && p[1] == 'd'.ord.to_u8 && p[2] == 'D'.ord.to_u8 && p[3] == 0_u8
-        return {DataType.date32, WireStringKind::Default}
+        return {DataType.date32, WireLayout::Default}
       elsif b0 == 't'.ord.to_u8 && p[1] == 'i'.ord.to_u8 && p[3] == 0_u8
         case p[2]
-        when 'M'.ord.to_u8 then return {DataType.interval(IntervalUnit::YearMonth), WireStringKind::Default}
-        when 'D'.ord.to_u8 then return {DataType.interval(IntervalUnit::DayTime), WireStringKind::Default}
-        when 'n'.ord.to_u8 then return {DataType.interval(IntervalUnit::MonthDayNano), WireStringKind::Default}
+        when 'M'.ord.to_u8 then return {DataType.interval(IntervalUnit::YearMonth), WireLayout::Default}
+        when 'D'.ord.to_u8 then return {DataType.interval(IntervalUnit::DayTime), WireLayout::Default}
+        when 'n'.ord.to_u8 then return {DataType.interval(IntervalUnit::MonthDayNano), WireLayout::Default}
         end
       end
       fmt = String.new(c_fmt)
-      {data_type_from_format(fmt), WireStringKind::Default}
+      {data_type_from_format(fmt), WireLayout::Default}
     end
 
     # ------------------------------------------------------------------
@@ -575,9 +666,11 @@ module Arrow
     # ------------------------------------------------------------------
     # Exports a single `Arrow::Field` as a C ABI `ArrowCABI::ArrowSchema`.
     # Caller must invoke `release_schema` once finished.
-    def export_field(field : Field) : ArrowCABI::ArrowSchema
+    #
+    # The array has to be exported with the same layout for `strings`.
+    def export_field(field : Field, *, strings : StringLayout = StringLayout::Views) : ArrowCABI::ArrowSchema
       dt = field.data_type
-      static_fmt = static_format_cstr(dt)
+      static_fmt = static_format_cstr(dt, strings)
       fmt_ptr = Pointer(UInt8).null
       owned_fmt_ptr = Pointer(UInt8).null
       name_ptr = Pointer(UInt8).null
@@ -587,7 +680,7 @@ module Arrow
       child_ptrs = Pointer(ArrowCABI::ArrowSchema*).null
       dict_struct = Pointer(ArrowCABI::ArrowSchema).null
       n_children = 0
-      exported_children = 0
+      exported = 0
       dict_exported = false
 
       flags = field.nullable? ? ArrowCABI::ARROW_FLAG_NULLABLE : 0_i64
@@ -611,43 +704,26 @@ module Arrow
 
         meta_ptr = encode_metadata(field.metadata)
 
-        if dt.list?
-          n_children = 1
-          child_structs = alloc_c_array(ArrowCABI::ArrowSchema, 1)
-          child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowSchema), 1)
-          child_structs[0] = export_field(Field.new(dt.list_element_name, dt.list_element_type, nullable: true))
-          child_ptrs[0] = child_structs
-          exported_children = 1
-        elsif dt.struct?
-          sfields = dt.struct_fields
-          n_children = sfields.size
-          if n_children > 0
-            child_structs = alloc_c_array(ArrowCABI::ArrowSchema, n_children)
-            child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowSchema), n_children)
-            sfields.each_with_index do |(cname, cdt), i|
-              child_structs[i] = export_field(Field.new(cname, cdt, nullable: true))
-              child_ptrs[i] = child_structs + i
-              exported_children = i + 1
-            end
-          end
-        elsif dt.map?
-          n_children = 1
-          child_structs = alloc_c_array(ArrowCABI::ArrowSchema, 1)
-          child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowSchema), 1)
-          child_structs[0] = export_map_entries_schema(dt)
-          child_ptrs[0] = child_structs
-          exported_children = 1
-        elsif dt.dictionary?
+        if dt.dictionary?
           dict_struct = alloc_c_array(ArrowCABI::ArrowSchema, 1)
-          dict_struct[0] = export_field(Field.new("", dt.dict_value_type, nullable: true))
+          dict_struct[0] = export_field(Field.new("", dt.dict_value_type, nullable: true), strings: strings)
           dict_exported = true
+        elsif children = exported_children(dt)
+          n_children = children.size
+          child_structs = alloc_c_array(ArrowCABI::ArrowSchema, n_children)
+          child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowSchema), n_children)
+          children.each_with_index do |child, i|
+            child_structs[i] = export_field(child, strings: strings)
+            child_ptrs[i] = child_structs + i
+            exported = i + 1
+          end
         end
 
         register_schema_pin(
           SchemaExportPin.new(owned_fmt_ptr, owned_name_ptr, meta_ptr, child_ptrs, child_structs, n_children, dict_struct)
         )
       rescue ex
-        exported_children.times { |i| release_schema(child_structs + i) }
+        exported.times { |i| release_schema(child_structs + i) }
         release_schema(dict_struct) if dict_exported
         AlignedLibC.free(owned_fmt_ptr.as(Void*)) unless owned_fmt_ptr.null?
         AlignedLibC.free(owned_name_ptr.as(Void*)) unless owned_name_ptr.null?
@@ -673,7 +749,9 @@ module Arrow
 
     # Exports an `Arrow::Schema` as a top-level `"+s"` struct `ArrowCABI::ArrowSchema`.
     # Caller must invoke `release_schema` once finished.
-    def export_schema(schema : Schema) : ArrowCABI::ArrowSchema
+    #
+    # Batches have to be exported with the same layout for `strings`.
+    def export_schema(schema : Schema, *, strings : StringLayout = StringLayout::Views) : ArrowCABI::ArrowSchema
       n = schema.size
       fields_ptr = schema.fields.to_unsafe
       meta_ptr = Pointer(UInt8).null
@@ -684,38 +762,41 @@ module Arrow
       has_complex_children = false
 
       # Calculate single contiguous arena size:
-      # [child_structs: n * sizeof(ArrowSchema)][child_ptrs: n * sizeof(ArrowSchema*)][leaf names...]
+      # [reference count][child_structs: n * sizeof(ArrowSchema)][child_ptrs: n * sizeof(ArrowSchema*)][leaf names...]
       structs_bytes = n.to_i64 * sizeof(ArrowCABI::ArrowSchema).to_i64
       ptrs_bytes = n.to_i64 * sizeof(Pointer(ArrowCABI::ArrowSchema)).to_i64
       names_bytes = 0_i64
+      leaf_children = 0
       i = 0
       while i < n
         f = fields_ptr[i]
         dt = f.data_type
-        if !dt.nested? && f.metadata.nil? && !static_format_cstr(dt).nil?
+        if !dt.nested? && f.metadata.nil? && !static_format_cstr(dt, strings).nil?
           names_bytes &+= f.name.bytesize.to_i64 + 1_i64
+          leaf_children &+= 1
         else
           has_complex_children = true
         end
         i &+= 1
       end
 
-      total_arena = structs_bytes + ptrs_bytes + names_bytes
+      total_arena = n == 0 ? 0_i64 : SCHEMA_ARENA_HEADER + structs_bytes + ptrs_bytes + names_bytes
       pin_id = begin
         meta_ptr = encode_metadata(schema.metadata)
         if total_arena > 0
           raw_arena = LibC.malloc(total_arena.to_u64)
           raise Error.new("malloc failed for ArrowSchema arena") if raw_arena.null?
           arena_ptr = raw_arena.as(Pointer(UInt8))
-          child_structs = arena_ptr.as(Pointer(ArrowCABI::ArrowSchema))
-          child_ptrs = (arena_ptr + structs_bytes).as(Pointer(ArrowCABI::ArrowSchema*))
-          name_cursor = arena_ptr + structs_bytes + ptrs_bytes
+          arena_ptr.as(Pointer(Atomic(Int32))).value = Atomic(Int32).new(1 + leaf_children)
+          child_structs = (arena_ptr + SCHEMA_ARENA_HEADER).as(Pointer(ArrowCABI::ArrowSchema))
+          child_ptrs = (arena_ptr + SCHEMA_ARENA_HEADER + structs_bytes).as(Pointer(ArrowCABI::ArrowSchema*))
+          name_cursor = arena_ptr + SCHEMA_ARENA_HEADER + structs_bytes + ptrs_bytes
 
           i = 0
           while i < n
             f = fields_ptr[i]
             dt = f.data_type
-            sf = (!dt.nested? && f.metadata.nil?) ? static_format_cstr(dt) : nil
+            sf = (!dt.nested? && f.metadata.nil?) ? static_format_cstr(dt, strings) : nil
             if sf
               fname = f.name
               flen = fname.bytesize
@@ -731,12 +812,12 @@ module Arrow
               cs.n_children = 0_i64
               cs.children = Pointer(ArrowCABI::ArrowSchema*).null
               cs.dictionary = Pointer(ArrowCABI::ArrowSchema).null
-              cs.release = @@schema_noop_release_cb
-              cs.private_data = Pointer(Void).null
+              cs.release = @@schema_leaf_release_cb
+              cs.private_data = arena_ptr.as(Void*)
               child_structs[i] = cs
               name_cursor += flen + 1
             else
-              child_structs[i] = export_field(f)
+              child_structs[i] = export_field(f, strings: strings)
             end
             child_ptrs[i] = child_structs + i
             exported_children = i + 1
@@ -756,7 +837,10 @@ module Arrow
         )
       rescue ex
         if has_complex_children
-          exported_children.times { |ci| release_schema(child_structs + ci) }
+          exported_children.times do |ci|
+            child = child_structs + ci
+            release_schema(child) unless child.value.private_data == arena_ptr.as(Void*)
+          end
         end
         AlignedLibC.free(meta_ptr.as(Void*)) unless meta_ptr.null?
         AlignedLibC.free(arena_ptr.as(Void*)) unless arena_ptr.null?
@@ -823,12 +907,15 @@ module Arrow
     # ------------------------------------------------------------------
     # Exports a single `ColumnArray` as a zero-copy `ArrowCABI::ArrowArray`.
     # Caller must invoke `release_array` once finished.
-    def export_array(array : ColumnArray, pool : MemoryPool? = nil) : ArrowCABI::ArrowArray
+    #
+    # Strings and binary values are copied unless `strings` is `StringLayout::Views`; more
+    # than 2 GiB of them in one array raise `OverflowError` with `StringLayout::Offsets`.
+    def export_array(array : ColumnArray, pool : MemoryPool? = nil, *, strings : StringLayout = StringLayout::Views) : ArrowCABI::ArrowArray
       if array.is_a?(ConstantArray)
         target_pool = pool || infer_array_pool(array.value) || MemoryPool.default
         materialized = Kernels.materialize_constant(array, target_pool)
         begin
-          return export_array(materialized, target_pool)
+          return export_array(materialized, target_pool, strings: strings)
         ensure
           materialized.release
         end
@@ -837,7 +924,8 @@ module Arrow
       retained = array.retain
       arr = ArrowCABI::ArrowArray.new
       arr.length = retained.length.to_i64
-      arr.null_count = retained.null_count.to_i64
+      # Consumers expect no nulls of unions and runs besides those of the children.
+      arr.null_count = array.is_a?(UnionArray) || array.is_a?(RunEndEncodedArray) ? 0_i64 : retained.null_count.to_i64
       arr.offset = 0_i64
       arr.n_children = 0_i64
       arr.children = Pointer(ArrowCABI::ArrowArray*).null
@@ -850,6 +938,7 @@ module Arrow
       n_children = 0
       exported_children = 0
       dict_exported = false
+      children : Array(ColumnArray)? = nil
       owned_buffers : Array(AlignedBuffer)? = nil
 
       pin_id = begin
@@ -857,16 +946,9 @@ module Arrow
         when NullColumnArray
           arr.n_buffers = 0_i64
           arr.buffers = Pointer(Void*).null
-        when Int8Array    then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 1_i64, pointerof(arr))
-        when Int16Array   then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 2_i64, pointerof(arr))
-        when Int32Array   then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr))
-        when Int64Array   then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr))
-        when UInt8Array   then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 1_i64, pointerof(arr))
-        when UInt16Array  then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 2_i64, pointerof(arr))
-        when UInt32Array  then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr))
-        when UInt64Array  then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr))
-        when Float32Array then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 4_i64, pointerof(arr))
-        when Float64Array then bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, 8_i64, pointerof(arr))
+        when PrimitiveArray, FixedSizeBinaryArray
+          width = retained.data_type.fixed_size || retained.data_type.primitive_byte_width || raise TypeError.new("#{retained.data_type} has no fixed width")
+          bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, width.to_i64, pointerof(arr))
         when Decimal128Array
           bufs, owned_buffers = export_fixed_width_buffers(retained.values, retained.validity, Decimal128Array::BYTE_WIDTH.to_i64, pointerof(arr))
         when IntervalArray
@@ -896,72 +978,74 @@ module Arrow
           end
           arr.n_buffers = 2_i64
           arr.buffers = bufs
-        when Utf8ViewArray
-          ob = [] of AlignedBuffer
-          bufs = export_view_buffers(retained, pointerof(arr), ob)
-          owned_buffers = ob
-        when BinaryViewArray
-          ob = [] of AlignedBuffer
-          bufs = export_view_buffers(retained, pointerof(arr), ob)
-          owned_buffers = ob
+        when Utf8ViewArray, BinaryViewArray
+          case strings
+          in .views?
+            owned_buffers = ob = [] of AlignedBuffer
+            bufs = export_view_buffers(retained, pointerof(arr), ob)
+          in .offsets?
+            bufs, owned_buffers = export_offset_buffers(retained, Int32, pool || retained.views.pool, pointerof(arr))
+          in .large_offsets?
+            bufs, owned_buffers = export_offset_buffers(retained, Int64, pool || retained.views.pool, pointerof(arr))
+          end
         when ListArray
           bufs, owned_buffers = export_offset_list_buffers(retained.offsets, retained.offset, retained.validity, pointerof(arr))
-          n_children = 1
-          child_structs = alloc_c_array(ArrowCABI::ArrowArray, 1)
-          child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowArray), 1)
-          child_structs[0] = export_array(retained.values, pool)
-          child_ptrs[0] = child_structs
-          exported_children = 1
-          arr.n_children = 1_i64
-          arr.children = child_ptrs
+          children = [retained.values] of ColumnArray
         when MapArray
           bufs, owned_buffers = export_offset_list_buffers(retained.offsets, retained.offset, retained.validity, pointerof(arr))
-          n_children = 1
-          child_structs = alloc_c_array(ArrowCABI::ArrowArray, 1)
-          child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowArray), 1)
-          child_structs[0] = export_array(retained.entries, pool)
-          child_ptrs[0] = child_structs
-          exported_children = 1
-          arr.n_children = 1_i64
-          arr.children = child_ptrs
+          children = [retained.entries] of ColumnArray
         when StructArray
-          bufs = alloc_c_array(Pointer(Void), 1)
-          if v = retained.validity
-            if v.bit_offset == 0
-              bufs[0] = v.buffer.data_ptr.as(Void*)
-            else
-              repacked = repack_bitmap_to_zero_offset(v)
-              owned_buffers = [repacked]
-              bufs[0] = repacked.data_ptr.as(Void*)
-            end
-          else
-            bufs[0] = Pointer(Void).null
-          end
-          arr.offset = 0_i64
-          arr.n_buffers = 1_i64
-          arr.buffers = bufs
-
-          n_children = retained.children.size
-          if n_children > 0
-            child_structs = alloc_c_array(ArrowCABI::ArrowArray, n_children)
-            child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowArray), n_children)
-            retained.children.each_with_index do |c, i|
-              child_structs[i] = export_array(c, pool)
-              child_ptrs[i] = child_structs + i
-              exported_children = i + 1
-            end
-          end
-          arr.n_children = n_children.to_i64
-          arr.children = child_ptrs
+          bufs, owned_buffers = export_validity_buffer(retained.validity, pointerof(arr))
+          children = retained.children
+        when FixedSizeListArray
+          bufs, owned_buffers = export_validity_buffer(retained.validity, pointerof(arr))
+          children = [retained.values] of ColumnArray
+        when ListViewArray
+          bufs, owned_buffers = export_list_view_buffers(retained, pointerof(arr))
+          children = [retained.values] of ColumnArray
+        when UnionArray
+          bufs = export_union_buffers(retained, pointerof(arr))
+          children = retained.children
+        when RunEndEncodedArray
+          arr.offset = retained.offset.to_i64
+          children = [retained.run_ends, retained.values] of ColumnArray
         when DictionaryArray
-          bufs, owned_buffers = export_fixed_width_buffers(retained.keys.values, retained.validity, 4_i64, pointerof(arr))
+          if retained.data_type.dict_index_type.kind.int32?
+            bufs, owned_buffers = export_fixed_width_buffers(retained.keys.values, retained.validity, 4_i64, pointerof(arr))
+          else
+            # Keys are Int32 in memory; the exported schema declares another index type.
+            keys = cast_dictionary_keys(retained)
+            begin
+              bufs, owned_buffers = export_fixed_width_buffers(keys, retained.validity, 1_i64, pointerof(arr))
+              (owned_buffers ||= [] of AlignedBuffer) << keys
+            rescue ex
+              keys.release
+              raise ex
+            end
+          end
           dict_struct = alloc_c_array(ArrowCABI::ArrowArray, 1)
-          dict_struct[0] = export_array(retained.values, pool)
+          dict_struct[0] = export_array(retained.values, pool, strings: strings)
           dict_exported = true
           arr.dictionary = dict_struct
         else
           raise UnsupportedError.new("Arrow C Data Interface export unsupported for #{array.class}")
         end
+
+        if children
+          n_children = children.size
+          child_structs = alloc_c_array(ArrowCABI::ArrowArray, n_children)
+          child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowArray), n_children)
+          children.each_with_index do |child, i|
+            child_structs[i] = export_array(child, pool, strings: strings)
+            child_ptrs[i] = child_structs + i
+            exported_children = i + 1
+          end
+          arr.n_children = n_children.to_i64
+          arr.children = child_ptrs
+        end
+
+        # Consumers size the buffers of an empty array as empty, so no offset may point into them.
+        arr.offset = 0_i64 if arr.length == 0 && !retained.is_a?(ListArray) && !retained.is_a?(MapArray)
 
         register_array_pin(
           ArrayExportPin.new(
@@ -990,21 +1074,27 @@ module Arrow
       arr.release = @@array_release_cb
       arr.private_data = Pointer(Void).new(pin_id)
       arr
+    ensure
+      Arrow.keep_alive(repacked_valid, repacked_vals)
     end
 
     # Exports a `RecordBatch` as a `{ArrowSchema, ArrowArray}` struct pair (zero-copy for dense batches!).
+    #
+    # `strings` is for consumers that do not know views, see `StringLayout`.
     def export_batch(
       raw_batch : RecordBatch,
       pool : MemoryPool = MemoryPool.default,
+      *,
+      strings : StringLayout = StringLayout::Views,
     ) : {ArrowCABI::ArrowSchema, ArrowCABI::ArrowArray}
       batch = raw_batch.filtered? ? Kernels.compact(raw_batch, pool) : raw_batch.retain
       c_schema = ArrowCABI::ArrowSchema.new
       schema_exported = false
 
       begin
-        c_schema = export_schema(batch.schema)
+        c_schema = export_schema(batch.schema, strings: strings)
         schema_exported = true
-        c_array = export_batch_array(batch, pool)
+        c_array = export_batch_array(batch, pool, strings)
         {c_schema, c_array}
       rescue ex
         release_schema(pointerof(c_schema)) if schema_exported
@@ -1015,43 +1105,82 @@ module Arrow
     end
 
     # Imports a `{ArrowSchema*, ArrowArray*}` struct pair into an Arrow `RecordBatch`
-    # backed by `pool`. (Does NOT release the caller's C structs; call `release_schema`/`release_array`.)
+    # copied into `pool`. (Does NOT release the caller's C structs; call `release_schema`/`release_array`.)
+    #
+    # With `move: true` the batch takes ownership of `c_array`, even if this raises, and
+    # borrows its buffers instead of copying them. `c_array` is then marked as released.
+    # Borrowed memory does not count towards the use of `pool`.
     def import_batch(
       c_schema : Pointer(ArrowCABI::ArrowSchema),
       c_array : Pointer(ArrowCABI::ArrowArray),
       pool : MemoryPool = MemoryPool.default,
+      *,
+      move : Bool = false,
     ) : RecordBatch
-      schema, wire_cols = import_schema_with_wire(c_schema)
-      import_batch_with_wire(schema, wire_cols, c_array, pool)
+      importing(c_array, pool, move) do |array, source|
+        schema, wire_cols = import_schema_with_wire(c_schema)
+        import_batch_with_wire(schema, wire_cols, array, source)
+      end
     end
 
     # Imports a struct `ArrowArray*` using a pre-imported Crystal `Schema`.
+    # See `#import_batch` for `move`.
     def import_batch_with_schema(
       schema : Schema,
       c_array : Pointer(ArrowCABI::ArrowArray),
       pool : MemoryPool = MemoryPool.default,
+      *,
+      move : Bool = false,
     ) : RecordBatch
-      import_batch_with_wire(schema, nil, c_array, pool)
+      importing(c_array, pool, move) do |array, source|
+        import_batch_with_wire(schema, nil, array, source)
+      end
     end
 
     # Schema-aware single-array import supporting standard Arrow `"u"`/`"U"`/`"z"`/`"Z"`
     # string/binary formats in addition to `"vu"`/`"vz"` views and all other Arrow types.
+    # See `#import_batch` for `move`.
     def import_array(
       c_array : Pointer(ArrowCABI::ArrowArray),
       c_schema : Pointer(ArrowCABI::ArrowSchema),
       pool : MemoryPool = MemoryPool.default,
+      *,
+      move : Bool = false,
     ) : ColumnArray
-      _, wire = import_field_with_wire(c_schema, "")
-      import_array_with_wire(c_array, wire.data_type, wire, pool)
+      importing(c_array, pool, move) do |array, source|
+        _, wire = import_field_with_wire(c_schema, "")
+        checked(import_array_with_wire(array, wire.data_type, wire, source))
+      end
     end
 
     # Imports an `ArrowArray*` given an explicit Crystal `DataType`.
+    # See `#import_batch` for `move`.
     def import_array(
       c_array : Pointer(ArrowCABI::ArrowArray),
       dt : DataType,
       pool : MemoryPool = MemoryPool.default,
+      *,
+      move : Bool = false,
     ) : ColumnArray
-      import_array_with_wire(c_array, dt, nil, pool)
+      importing(c_array, pool, move) do |array, source|
+        checked(import_array_with_wire(array, dt, nil, source))
+      end
+    end
+
+    # Yields the array to import and where its buffers come from. When moving, the
+    # producer keeps its memory until everything imported from it is released.
+    private def importing(c_array : Pointer(ArrowCABI::ArrowArray), pool : MemoryPool, move : Bool, &)
+      drain_deferred_releases
+      return yield c_array, ImportSource.new(pool) unless move
+      raise SchemaError.new("Null ArrowArray pointer") if c_array.null?
+      raise SchemaError.new("Cannot move an ArrowArray that is already released") if c_array.value.release.pointer.null?
+
+      owner = ForeignOwner.take(c_array)
+      begin
+        yield ForeignOwner.array(owner), ImportSource.new(pool, owner)
+      ensure
+        ForeignOwner.release(owner)
+      end
     end
 
     # Invokes the C `release` callback on `c_array` if non-null and unreleased.
@@ -1068,15 +1197,22 @@ module Arrow
 
     # Exports a list of `RecordBatch`es as an `ArrowArrayStream`.
     # Retains all input batches so callers may release their handles immediately.
+    #
+    # `strings` is for consumers that do not know views, see `StringLayout`.
+    #
+    # A consumer may read the stream from any thread. Calls from a thread that Crystal
+    # did not create are answered by one that it did, which stays around for later calls.
     def export_stream(
       schema : Schema,
       batches : Array(RecordBatch),
       pool : MemoryPool = MemoryPool.default,
+      *,
+      strings : StringLayout = StringLayout::Views,
     ) : ArrowCABI::ArrowArrayStream
       retained = Array(RecordBatch).new(batches.size)
       begin
         batches.each { |b| retained << b.retain }
-        pin = StreamExportPin.new(schema, pool, batches: retained)
+        pin = StreamExportPin.new(schema, pool, strings, batches: retained)
         pin_id = register_stream_pin(pin)
         make_c_stream(pin_id)
       rescue ex
@@ -1087,12 +1223,19 @@ module Arrow
 
     # Exports a lazy `RecordBatch` producer as an `ArrowArrayStream`.
     # The producer should return an owned `RecordBatch` per call and `nil` at end-of-stream.
+    # `strings` is for consumers that do not know views, see `StringLayout`.
+    #
+    # When the consumer reads from a thread that Crystal did not create, the producer runs
+    # in an isolated execution context of its own. It must not wait for fibers of a context
+    # whose threads are all blocked in the C function that reads the stream.
     def export_stream(
       schema : Schema,
       producer : Proc(RecordBatch?),
       pool : MemoryPool = MemoryPool.default,
+      *,
+      strings : StringLayout = StringLayout::Views,
     ) : ArrowCABI::ArrowArrayStream
-      pin = StreamExportPin.new(schema, pool, producer: producer)
+      pin = StreamExportPin.new(schema, pool, strings, producer: producer)
       pin_id = register_stream_pin(pin)
       make_c_stream(pin_id)
     end
@@ -1100,9 +1243,14 @@ module Arrow
     # Reads the `Schema` from an `ArrowArrayStream`.
     def import_stream_schema(c_stream : Pointer(ArrowCABI::ArrowArrayStream)) : Schema
       schema, wire_cols = read_stream_schema_with_wire(c_stream)
-      if wire_cols.any?(&.needs_wire_tracking?)
-        key = {c_stream.address, c_stream.value.private_data.address}
-        @@pin_mutex.synchronize { @@stream_wire_schemas[key] = wire_cols }
+      key = {c_stream.address, c_stream.value.private_data.address}
+      @@pin_mutex.synchronize do
+        if wire_cols.any?(&.needs_wire_tracking?)
+          @@stream_wire_schemas[key] = wire_cols
+        else
+          # An earlier stream at this address may not have gone through `release_stream`.
+          @@stream_wire_schemas.delete(key)
+        end
       end
       normalize_schema(schema)
     end
@@ -1126,10 +1274,8 @@ module Arrow
         return nil
       end
       wire_cols = @@pin_mutex.synchronize { @@stream_wire_schemas[key]? }
-      begin
-        import_batch_with_wire(schema, wire_cols, pointerof(c_array), pool)
-      ensure
-        release_array(pointerof(c_array))
+      importing(pointerof(c_array), pool, move: true) do |array, source|
+        import_batch_with_wire(schema, wire_cols, array, source)
       end
     end
 
@@ -1152,12 +1298,9 @@ module Arrow
             raise Error.new(msg)
           end
           break if c_array.release.pointer.null?
-          batch = begin
-            import_batch_with_wire(schema, wire_cols, pointerof(c_array), pool)
-          ensure
-            release_array(pointerof(c_array))
+          batches << importing(pointerof(c_array), pool, move: true) do |array, source|
+            import_batch_with_wire(schema, wire_cols, array, source)
           end
-          batches << batch
         end
         {norm_schema, batches}
       rescue ex
@@ -1183,14 +1326,17 @@ module Arrow
       stream : ArrowCABI::ArrowArrayStream*,
       out_schema : ArrowCABI::ArrowSchema*,
     ) : Int32
+      return 22_i32 if stream.null? || out_schema.null? || stream.value.private_data.null?
+      # Running Crystal code crashes on a thread the GC does not know.
+      return ForeignCalls.perform(:get_schema, stream, out_schema.as(Void*)) unless Thread.current?
+
       pin : StreamExportPin? = nil
       begin
-        return 22_i32 if stream.null? || out_schema.null? || stream.value.private_data.null?
         pin = lookup_stream_pin(stream.value.private_data.address)
         return 22_i32 unless pin
 
         pin.clear_error
-        out_schema.value = export_schema(pin.schema)
+        out_schema.value = export_schema(pin.schema, strings: pin.strings)
         0_i32
       rescue ex
         if p = pin
@@ -1207,9 +1353,11 @@ module Arrow
       stream : ArrowCABI::ArrowArrayStream*,
       out_array : ArrowCABI::ArrowArray*,
     ) : Int32
+      return 22_i32 if stream.null? || out_array.null? || stream.value.private_data.null?
+      return ForeignCalls.perform(:get_next, stream, out_array.as(Void*)) unless Thread.current?
+
       pin : StreamExportPin? = nil
       begin
-        return 22_i32 if stream.null? || out_array.null? || stream.value.private_data.null?
         pin = lookup_stream_pin(stream.value.private_data.address)
         return 22_i32 unless pin
 
@@ -1222,7 +1370,7 @@ module Arrow
         begin
           dense = batch.filtered? ? Kernels.compact(batch, pin.pool) : batch.retain
           begin
-            out_array.value = export_batch_array(dense, pin.pool)
+            out_array.value = export_batch_array(dense, pin.pool, pin.strings)
           ensure
             dense.release
           end
@@ -1242,8 +1390,9 @@ module Arrow
     end
 
     protected def stream_get_last_error_cb(stream : ArrowCABI::ArrowArrayStream*) : LibC::Char*
+      return Pointer(LibC::Char).null if stream.null? || stream.value.private_data.null?
+      return ForeignCalls.last_error(stream) unless Thread.current?
       begin
-        return Pointer(LibC::Char).null if stream.null? || stream.value.private_data.null?
         pin = lookup_stream_pin(stream.value.private_data.address)
         return Pointer(LibC::Char).null unless pin
         pin.last_error_cstr.as(LibC::Char*)
@@ -1257,8 +1406,7 @@ module Arrow
       begin
         unless stream.value.private_data.null?
           pin_id = stream.value.private_data.address
-          pin = @@pin_mutex.synchronize { @@stream_pins.delete(pin_id) }
-          pin.try(&.release_all)
+          release_stream_pin(pin_id) unless defer_release?(PinKind::Stream, pin_id)
         end
       rescue
         # Never unwind across the C ABI boundary
@@ -1268,10 +1416,94 @@ module Arrow
       end
     end
 
-    protected def noop_release_schema_cb(ptr : ArrowCABI::ArrowSchema*) : Void
-      return if ptr.null?
+    # Releases a leaf child living in its parent's arena. Runs on any thread: it uses
+    # neither the GC nor the Crystal runtime.
+    protected def release_schema_leaf_cb(ptr : ArrowCABI::ArrowSchema*) : Void
+      return if ptr.null? || ptr.value.release.pointer.null?
+      arena = ptr.value.private_data.as(Pointer(UInt8))
       ptr.value.private_data = Pointer(Void).null
       ptr.value.release = Proc(ArrowCABI::ArrowSchema*, Void).new(Pointer(Void).null, Pointer(Void).null)
+      unref_schema_arena(arena)
+    end
+
+    protected def unref_schema_arena(arena : Pointer(UInt8)) : Nil
+      AlignedLibC.free(arena.as(Void*)) if arena.as(Pointer(Atomic(Int32))).value.sub(1) == 1
+    end
+
+    # Consumers such as DuckDB and Arrow C++ release from their own worker threads. Taking
+    # a lock or allocating there crashes, since Crystal and its GC do not know the thread.
+    # Returns `true` after queueing the release instead: for a service thread once a stream
+    # was exported, and for the next Crystal-side call otherwise.
+    private def defer_release?(kind : PinKind, pin_id : UInt64) : Bool
+      return false if Thread.current?
+      raw = LibC.malloc(sizeof(DeferredRelease).to_u64)
+      return true if raw.null? # Leaking the pin is the only safe choice left.
+      push_deferred(raw.as(Pointer(DeferredRelease)), kind, pin_id)
+      ForeignCalls.wake_for_releases
+      true
+    end
+
+    protected def push_deferred(node : Pointer(DeferredRelease), kind : PinKind, pin_id : UInt64) : Nil
+      head = @@deferred_releases.get
+      loop do
+        node.value = DeferredRelease.new(kind, pin_id, head)
+        head, stored = @@deferred_releases.compare_and_set(head, node.address)
+        return if stored
+      end
+    end
+
+    protected def deferred_releases? : Bool
+      @@deferred_releases.get != 0
+    end
+
+    # Performs the releases queued by `push_deferred`.
+    protected def drain_deferred_releases : Nil
+      settle_deferred_releases if @@deferred_releases.get(:relaxed) != 0
+    end
+
+    # Performs them and also waits for those another thread is performing.
+    private def settle_deferred_releases : Nil
+      @@drain_lock.synchronize do
+        address = @@deferred_releases.swap(0_u64)
+        while address != 0
+          node = Pointer(DeferredRelease).new(address)
+          entry = node.value
+          address = entry.next_address
+          if entry.kind.import?
+            ForeignOwner.destroy(node.as(Pointer(ForeignOwner)))
+            next
+          end
+          LibC.free(node.as(Void*))
+          case entry.kind
+          when .array?  then release_array_pin(entry.pin_id)
+          when .schema? then release_schema_pin(entry.pin_id)
+          else               release_stream_pin(entry.pin_id)
+          end
+        end
+      end
+    end
+
+    private def release_stream_pin(pin_id : UInt64) : Nil
+      pin = @@pin_mutex.synchronize { @@stream_pins.delete(pin_id) }
+      pin.try(&.release_all)
+    end
+
+    private def release_schema_pin(pin_id : UInt64) : Nil
+      pin = @@pin_mutex.synchronize { @@schema_pins.delete(pin_id) }
+      return unless pin
+      if pin.has_releasable_children?
+        pin.child_count.times { |i| release_schema(pin.child_structs + i) }
+      end
+      release_schema(pin.dictionary_struct) unless pin.dictionary_struct.null?
+      pin.release_all
+    end
+
+    private def release_array_pin(pin_id : UInt64) : Nil
+      pin = @@pin_mutex.synchronize { @@array_pins.delete(pin_id) }
+      return unless pin
+      pin.child_count.times { |i| release_array(pin.child_structs + i) }
+      release_array(pin.dictionary_struct) unless pin.dictionary_struct.null?
+      pin.release_all
     end
 
     protected def release_schema_cb(ptr : ArrowCABI::ArrowSchema*) : Void
@@ -1279,24 +1511,7 @@ module Arrow
       begin
         unless ptr.value.private_data.null?
           pin_id = ptr.value.private_data.address
-          pin = @@pin_mutex.synchronize { @@schema_pins.delete(pin_id) }
-          if p = pin
-            if p.has_releasable_children?
-              p.child_count.times do |i|
-                begin
-                  release_schema(p.child_structs + i)
-                rescue
-                end
-              end
-            end
-            unless p.dictionary_struct.null?
-              begin
-                release_schema(p.dictionary_struct)
-              rescue
-              end
-            end
-            p.release_all
-          end
+          release_schema_pin(pin_id) unless defer_release?(PinKind::Schema, pin_id)
         end
       rescue
         # Never unwind across the C ABI boundary
@@ -1311,22 +1526,7 @@ module Arrow
       begin
         unless ptr.value.private_data.null?
           pin_id = ptr.value.private_data.address
-          pin = @@pin_mutex.synchronize { @@array_pins.delete(pin_id) }
-          if p = pin
-            p.child_count.times do |i|
-              begin
-                release_array(p.child_structs + i)
-              rescue
-              end
-            end
-            unless p.dictionary_struct.null?
-              begin
-                release_array(p.dictionary_struct)
-              rescue
-              end
-            end
-            p.release_all
-          end
+          release_array_pin(pin_id) unless defer_release?(PinKind::Array, pin_id)
         end
       rescue
         # Never unwind across the C ABI boundary
@@ -1385,51 +1585,11 @@ module Arrow
         base_dt = DataType.dictionary(idx_dt, val_field.data_type)
         dt = dict_ordered ? DataType.new(TypeKind::Dictionary, child_types: base_dt.child_types, keys_sorted: true) : base_dt
         wire = WireFieldInfo.new(dt, dictionary: val_wire)
-      elsif fp[0] == '+'.ord.to_u8 && fp[2] == 0_u8 && fp[1] == 'l'.ord.to_u8
-        raise SchemaError.new("Arrow List schema must have 1 child, got #{cs.n_children}") unless cs.n_children == 1
-        raise SchemaError.new("Arrow List schema has null children pointer") if cs.children.null? || cs.children[0].null?
-        elem, elem_wire = import_field_with_wire(cs.children[0], "item")
-        dt = DataType.list(elem.data_type, elem.name)
-        wire = WireFieldInfo.new(dt, children: [elem_wire])
-      elsif fp[0] == '+'.ord.to_u8 && fp[2] == 0_u8 && fp[1] == 's'.ord.to_u8
-        nc = cs.n_children.to_i32
-        raise SchemaError.new("Arrow Struct schema has null children pointer") if nc > 0 && cs.children.null?
-        fields = Array({String, DataType}).new(nc)
-        child_wires = Array(WireFieldInfo).new(nc)
-        nc.times do |i|
-          raise SchemaError.new("Arrow Struct schema child #{i} is null") if cs.children[i].null?
-          cf, cw = import_field_with_wire(cs.children[i], "field_#{i}")
-          fields << {cf.name, cf.data_type}
-          child_wires << cw
-        end
-        dt = DataType.struct_type(fields)
-        wire = WireFieldInfo.new(dt, children: child_wires)
-      elsif fp[0] == '+'.ord.to_u8 && fp[2] == 0_u8 && fp[1] == 'm'.ord.to_u8
-        raise SchemaError.new("Arrow Map schema must have 1 entries child, got #{cs.n_children}") unless cs.n_children == 1
-        raise SchemaError.new("Arrow Map schema has null children pointer") if cs.children.null? || cs.children[0].null?
-        entries_schema = cs.children[0].value
-        unless entries_schema.n_children == 2
-          raise SchemaError.new("Arrow Map entries struct must have 2 children, got #{entries_schema.n_children}")
-        end
-        if entries_schema.children.null? || entries_schema.children[0].null? || entries_schema.children[1].null?
-          raise SchemaError.new("Arrow Map entries struct has null child pointer")
-        end
-        k_field, k_wire = import_field_with_wire(entries_schema.children[0], "key")
-        v_field, v_wire = import_field_with_wire(entries_schema.children[1], "value")
-        keys_sorted = (cs.flags & ArrowCABI::ARROW_FLAG_MAP_KEYS_SORTED) != 0
-        dt = DataType.map(
-          k_field.data_type,
-          v_field.data_type,
-          key_name: k_field.name,
-          value_name: v_field.name,
-          keys_sorted: keys_sorted
-        )
-        entries_dt = DataType.struct_type([{dt.map_key_name, dt.map_key_type}, {dt.map_value_name, dt.map_value_type}])
-        entries_wire = WireFieldInfo.new(entries_dt, children: [k_wire, v_wire])
-        wire = WireFieldInfo.new(dt, children: [entries_wire])
+      elsif fp[0] == '+'.ord.to_u8
+        dt, wire = import_nested_type(cs, String.new(cs.format))
       else
         dt, sk = parse_format_cstr(cs.format)
-        wire = WireFieldInfo.new(dt, string_kind: sk)
+        wire = WireFieldInfo.new(dt, layout: sk)
       end
 
       {Field.new(name, dt, nullable: nullable, metadata: metadata), wire}
@@ -1499,38 +1659,11 @@ module Arrow
 
     # Normalizes dictionary index types to Int32 recursively to match physical `DictionaryArray` storage.
     private def normalize_data_type(dt : DataType) : DataType
-      case dt.kind
-      when .dictionary?
-        val_dt = normalize_data_type(dt.dict_value_type)
-        if dt.dict_index_type.kind.int32? && val_dt == dt.dict_value_type
-          dt
-        else
-          DataType.new(TypeKind::Dictionary, child_types: [DataType.int32, val_dt], keys_sorted: dt.keys_sorted?)
-        end
-      when .list?
-        elem_dt = normalize_data_type(dt.list_element_type)
-        elem_dt == dt.list_element_type ? dt : DataType.list(elem_dt, dt.list_element_name)
-      when .struct?
-        sfields = dt.struct_fields
-        changed = false
-        norm_fields = Array({String, DataType}).new(sfields.size) do |i|
-          name, cdt = sfields[i]
-          ndt = normalize_data_type(cdt)
-          changed = true if ndt != cdt
-          {name, ndt}
-        end
-        changed ? DataType.struct_type(norm_fields) : dt
-      when .map?
-        kdt = normalize_data_type(dt.map_key_type)
-        vdt = normalize_data_type(dt.map_value_type)
-        if kdt == dt.map_key_type && vdt == dt.map_value_type
-          dt
-        else
-          DataType.map(kdt, vdt, key_name: dt.map_key_name, value_name: dt.map_value_name, keys_sorted: dt.keys_sorted?)
-        end
-      else
-        dt
-      end
+      types = dt.child_types
+      return dt unless types
+      types = types.map { |type| normalize_data_type(type) }
+      types[0] = DataType.int32 if dt.dictionary?
+      with_child_types(dt, types)
     end
 
     private def normalize_schema(schema : Schema) : Schema
@@ -1557,7 +1690,13 @@ module Arrow
       when Decimal128Array then array.values.pool
       when IntervalArray   then array.values.pool
       when ListArray       then array.offsets.pool
+      when ListViewArray   then array.offsets.pool
       when MapArray        then array.offsets.pool
+      when UnionArray      then array.type_ids.pool
+      when FixedSizeBinaryArray
+        array.values.pool
+      when FixedSizeListArray, RunEndEncodedArray
+        infer_array_pool(array.values)
       when DictionaryArray then array.keys.values.pool
       when StructArray
         array.children.first?.try { |c| infer_array_pool(c) } || array.validity.try(&.buffer.pool)
@@ -1575,7 +1714,7 @@ module Arrow
       schema : Schema,
       wire_cols : Array(WireFieldInfo)?,
       c_array : Pointer(ArrowCABI::ArrowArray),
-      pool : MemoryPool,
+      source : ImportSource,
     ) : RecordBatch
       raise SchemaError.new("Null ArrowArray pointer") if c_array.null?
       raw_len = c_array.value.length
@@ -1591,29 +1730,14 @@ module Arrow
       raise SchemaError.new("C ArrowArray children (#{n_cols}) != schema width (#{schema.size})") unless n_cols == schema.size
       raise SchemaError.new("C ArrowArray has null children pointer for #{n_cols} columns") if n_cols > 0 && c_array.value.children.null?
 
+      reject_row_nulls(c_array, offset, len)
+
       cols = Array(ColumnArray).new(n_cols)
       begin
         n_cols.times do |i|
-          child_ptr = c_array.value.children[i]
-          raise SchemaError.new("C ArrowArray child #{i} is null") if child_ptr.null?
-          wire = wire_cols && i < wire_cols.size ? wire_cols[i] : nil
+          wire = wire_cols.try(&.[i]?)
           col_dt = wire ? wire.data_type : schema[i].data_type
-          child = import_array_with_wire(child_ptr, col_dt, wire, pool)
-          if offset > 0
-            if child.length.to_i64 < offset.to_i64 + len.to_i64
-              child.release
-              raise SchemaError.new(
-                "C ArrowArray child #{i} length (#{child.length}) < batch offset + length (#{offset.to_i64 + len.to_i64})"
-              )
-            end
-            begin
-              cols << child.slice(offset, len)
-            ensure
-              child.release
-            end
-          else
-            cols << child
-          end
+          cols << checked(import_child(c_array, i, col_dt, wire_cols, source, offset.to_i64, len.to_i64))
         end
 
         schema_mismatch = false
@@ -1638,10 +1762,23 @@ module Arrow
                        schema
                      end
 
-        RecordBatch.new(out_schema, cols, len, nil)
+        RecordBatch.new(out_schema, cols, len)
       rescue ex
         cols.each(&.release)
         raise ex
+      end
+    end
+
+    # A `RecordBatch` cannot represent a null row, only null values.
+    private def reject_row_nulls(c_array : Pointer(ArrowCABI::ArrowArray), offset : Int32, len : Int32) : Nil
+      return if c_array.value.null_count == 0 || c_array.value.n_buffers < 1 || c_array.value.buffers.null?
+      bits = c_array.value.buffers[0].as(Pointer(UInt8))
+      return if bits.null?
+      len.times do |i|
+        bit = offset.to_i64 + i
+        if bits[bit >> 3].bit(bit & 7) == 0
+          raise SchemaError.new("C ArrowArray row #{i} is null; a struct array with nulls cannot become a RecordBatch")
+        end
       end
     end
 
@@ -1649,9 +1786,10 @@ module Arrow
       c_array : Pointer(ArrowCABI::ArrowArray),
       dt : DataType,
       wire : WireFieldInfo?,
-      pool : MemoryPool,
+      source : ImportSource,
     ) : ColumnArray
       raise SchemaError.new("Null ArrowArray pointer") if c_array.null?
+      pool = source.pool
 
       # Zero-copy fast path for unmodified Crystal-exported ArrowArrays on the same MemoryPool.
       # Retains the underlying refcounted ColumnArray directly so releasing the C struct still
@@ -1663,7 +1801,7 @@ module Arrow
           if orig.length.to_i64 == c_array.value.length &&
              pin.exported_offset == c_array.value.offset &&
              pin.buffer_ptrs == c_array.value.buffers &&
-             orig.data_type == dt
+             orig.data_type == dt && normalized?(dt)
             orig_pool = infer_array_pool(orig)
             if orig_pool.nil? || orig_pool.same?(pool)
               return orig.retain
@@ -1694,8 +1832,14 @@ module Arrow
       bufs = c_array.value.buffers
 
       return NullColumnArray.new(len) if dt.kind.null?
+      types = dt.child_types
+      if types && !dt.dictionary? && n_children != (dt.map? ? 1 : types.size)
+        raise SchemaError.new("Arrow #{dt.kind} array must have #{dt.map? ? 1 : types.size} children, got #{n_children}")
+      end
+      return import_run_end_encoded(c_array, dt, wire, offset, len, source) if dt.kind.run_end_encoded?
 
       raise SchemaError.new("ArrowArray has null buffers pointer for n_buffers=#{n_buffers}") if n_buffers > 0 && bufs.null?
+      return import_union(c_array, dt, wire, offset, len, source) if dt.kind.union?
 
       validity = if n_buffers > 0
                    import_validity(bufs[0].as(Pointer(UInt8)), offset, len, null_count, pool)
@@ -1707,18 +1851,28 @@ module Arrow
 
       begin
         case dt.kind
-        when .int8?  then import_primitive_checked(Int8, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .int16? then import_primitive_checked(Int16, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .int32?, .date32?
-          import_primitive_checked(Int32, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .int64?, .timestamp?, .duration?
-          import_primitive_checked(Int64, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .uint8?   then import_primitive_checked(UInt8, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .uint16?  then import_primitive_checked(UInt16, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .uint32?  then import_primitive_checked(UInt32, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .uint64?  then import_primitive_checked(UInt64, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .float32? then import_primitive_checked(Float32, dt, bufs, n_buffers, offset, len, validity, pool)
-        when .float64? then import_primitive_checked(Float64, dt, bufs, n_buffers, offset, len, validity, pool)
+        when .int8?  then import_primitive_checked(Int8, dt, bufs, n_buffers, offset, len, validity, source)
+        when .int16? then import_primitive_checked(Int16, dt, bufs, n_buffers, offset, len, validity, source)
+        when .int32?, .date32?, .time32?, .decimal32?
+          import_primitive_checked(Int32, dt, bufs, n_buffers, offset, len, validity, source)
+        when .int64?, .timestamp?, .duration?, .date64?, .time64?, .decimal64?
+          import_primitive_checked(Int64, dt, bufs, n_buffers, offset, len, validity, source)
+        when .uint8?   then import_primitive_checked(UInt8, dt, bufs, n_buffers, offset, len, validity, source)
+        when .uint16?  then import_primitive_checked(UInt16, dt, bufs, n_buffers, offset, len, validity, source)
+        when .uint32?  then import_primitive_checked(UInt32, dt, bufs, n_buffers, offset, len, validity, source)
+        when .uint64?  then import_primitive_checked(UInt64, dt, bufs, n_buffers, offset, len, validity, source)
+        when .float16? then import_primitive_checked(Float16, dt, bufs, n_buffers, offset, len, validity, source)
+        when .float32? then import_primitive_checked(Float32, dt, bufs, n_buffers, offset, len, validity, source)
+        when .float64? then import_primitive_checked(Float64, dt, bufs, n_buffers, offset, len, validity, source)
+        when .decimal256?
+          import_primitive_checked(Int256, dt, bufs, n_buffers, offset, len, validity, source)
+        when .fixed_size_binary?
+          import_fixed_size_binary(dt, bufs, n_buffers, offset, len, validity, source)
+        when .fixed_size_list?
+          raise SchemaError.new("Arrow FixedSizeList requires at least 1 buffer, got 0") if n_buffers == 0
+          import_fixed_size_list(c_array, dt, wire, offset, len, validity, source)
+        when .list_view?
+          import_list_view(c_array, dt, wire, offset, len, validity, source)
         when .boolean?
           raise SchemaError.new("Arrow Boolean requires at least 2 buffers, got #{n_buffers}") unless n_buffers >= 2
           if len == 0
@@ -1736,35 +1890,31 @@ module Arrow
             end
           end
         when .utf8_view?
-          sk = wire ? wire.string_kind : WireStringKind::Default
+          sk = wire ? wire.layout : WireLayout::Default
           case sk
           when .utf8?
-            import_offset_varbinary(Utf8ViewArrayBuilder, Int32, bufs, n_buffers, offset, len, validity, pool)
+            import_offset_varbinary(Utf8ViewArray, Int32, bufs, n_buffers, offset, len, validity, source)
           when .large_utf8?
-            import_offset_varbinary(Utf8ViewArrayBuilder, Int64, bufs, n_buffers, offset, len, validity, pool)
+            import_offset_varbinary(Utf8ViewArray, Int64, bufs, n_buffers, offset, len, validity, source)
           else
-            import_view_array(Utf8ViewArray, Utf8ViewArrayBuilder, bufs, n_buffers, offset, len, validity, pool)
+            import_view_array(Utf8ViewArray, Utf8ViewArrayBuilder, bufs, n_buffers, offset, len, validity, source)
           end
         when .binary_view?
-          sk = wire ? wire.string_kind : WireStringKind::Default
+          sk = wire ? wire.layout : WireLayout::Default
           case sk
           when .binary?
-            import_offset_varbinary(BinaryViewArrayBuilder, Int32, bufs, n_buffers, offset, len, validity, pool)
+            import_offset_varbinary(BinaryViewArray, Int32, bufs, n_buffers, offset, len, validity, source)
           when .large_binary?
-            import_offset_varbinary(BinaryViewArrayBuilder, Int64, bufs, n_buffers, offset, len, validity, pool)
+            import_offset_varbinary(BinaryViewArray, Int64, bufs, n_buffers, offset, len, validity, source)
           else
-            import_view_array(BinaryViewArray, BinaryViewArrayBuilder, bufs, n_buffers, offset, len, validity, pool)
+            import_view_array(BinaryViewArray, BinaryViewArrayBuilder, bufs, n_buffers, offset, len, validity, source)
           end
         when .decimal128?
           raise SchemaError.new("Arrow Decimal128 requires at least 2 buffers, got #{n_buffers}") unless n_buffers >= 2
           raise SchemaError.new("Arrow Decimal128 missing values buffer") if len > 0 && bufs[1].null?
           byte_len = len.to_i64 * Decimal128Array::BYTE_WIDTH
-          buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+          buf = source.buffer(bufs[1].as(Pointer(UInt8)) + offset.to_i64 * Decimal128Array::BYTE_WIDTH, byte_len, alignof(Int128))
           begin
-            if byte_len > 0
-              src = (bufs[1].as(Pointer(Int128)) + offset).as(Void*)
-              AlignedLibC.memcpy(buf.data_ptr.as(Void*), src, byte_len.to_u64)
-            end
             Decimal128Array.new(buf, len, validity, dt)
           rescue ex
             buf.release
@@ -1775,12 +1925,8 @@ module Arrow
           raise SchemaError.new("Arrow Interval missing values buffer") if len > 0 && bufs[1].null?
           bw = dt.primitive_byte_width.not_nil!.to_i64
           byte_len = len.to_i64 * bw
-          buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+          buf = source.buffer(bufs[1].as(Pointer(UInt8)) + offset.to_i64 * bw, byte_len, Math.min(bw, 8_i64).to_i32)
           begin
-            if byte_len > 0
-              src = (bufs[1].as(Pointer(UInt8)) + offset.to_i64 * bw).as(Void*)
-              AlignedLibC.memcpy(buf.data_ptr.as(Void*), src, byte_len.to_u64)
-            end
             IntervalArray.new(buf, len, validity, dt)
           rescue ex
             buf.release
@@ -1788,23 +1934,13 @@ module Arrow
           end
         when .list?
           raise SchemaError.new("Arrow List requires at least 2 buffers, got #{n_buffers}") unless n_buffers >= 2
-          raise SchemaError.new("Arrow List array must have 1 child, got #{n_children}") unless n_children == 1
-          if c_array.value.children.null? || c_array.value.children[0].null?
-            raise SchemaError.new("Arrow List array has null child pointer")
-          end
           raise SchemaError.new("Arrow List missing offsets buffer") if len > 0 && bufs[1].null?
-          offsets_bytes = (len.to_i64 + 1) * sizeof(Int32)
-          offsets_buf = AlignedBuffer.allocate(offsets_bytes, pool: pool, zero: len == 0 && bufs[1].null?)
+          offsets_buf = import_offsets(bufs[1], offset, len, wire.try(&.layout.large_list?) || false, source)
           list_values : ColumnArray? = nil
           begin
-            if !(len == 0 && bufs[1].null?)
-              src_off = (bufs[1].as(Pointer(Int32)) + offset).as(Void*)
-              AlignedLibC.memcpy(offsets_buf.data_ptr.as(Void*), src_off, offsets_bytes.to_u64)
-            end
-            elem_wire = wire.try(&.children).try(&.[0]?)
-            list_values = import_array_with_wire(c_array.value.children[0], dt.list_element_type, elem_wire, pool)
-            out_dt = list_values.data_type == dt.list_element_type ? dt : DataType.list(list_values.data_type, dt.list_element_name)
-            ListArray.new(offsets_buf, list_values, len, validity, 0, out_dt)
+            list_values = import_child(c_array, 0, dt.list_element_type, wire.try(&.children), source)
+            validate_offsets(offsets_buf.as_ptr(Int32), len, list_values.length)
+            ListArray.new(offsets_buf, list_values, len, validity, 0, with_child_types(dt, [list_values.data_type]))
           rescue ex
             list_values.try(&.release)
             offsets_buf.release
@@ -1812,34 +1948,15 @@ module Arrow
           end
         when .map?
           raise SchemaError.new("Arrow Map requires at least 2 buffers, got #{n_buffers}") unless n_buffers >= 2
-          raise SchemaError.new("Arrow Map array must have 1 entries child, got #{n_children}") unless n_children == 1
-          if c_array.value.children.null? || c_array.value.children[0].null?
-            raise SchemaError.new("Arrow Map array has null entries child pointer")
-          end
           raise SchemaError.new("Arrow Map missing offsets buffer") if len > 0 && bufs[1].null?
-          offsets_bytes = (len.to_i64 + 1) * sizeof(Int32)
-          offsets_buf = AlignedBuffer.allocate(offsets_bytes, pool: pool, zero: len == 0 && bufs[1].null?)
+          offsets_buf = import_offsets(bufs[1], offset, len, false, source)
           entries_raw : ColumnArray? = nil
           begin
-            if !(len == 0 && bufs[1].null?)
-              src_off = (bufs[1].as(Pointer(Int32)) + offset).as(Void*)
-              AlignedLibC.memcpy(offsets_buf.data_ptr.as(Void*), src_off, offsets_bytes.to_u64)
-            end
-            entries_dt = DataType.struct_type([{dt.map_key_name, dt.map_key_type}, {dt.map_value_name, dt.map_value_type}])
-            entries_wire = wire.try(&.children).try(&.[0]?)
-            entries_raw = import_array_with_wire(c_array.value.children[0], entries_dt, entries_wire, pool)
+            entries_dt = DataType.struct_type(dt.child_fields || [] of Field)
+            entries_raw = import_child(c_array, 0, entries_dt, wire.try(&.children), source)
             entries = entries_raw.as(StructArray)
-            out_dt = if entries.child(0).data_type == dt.map_key_type && entries.child(1).data_type == dt.map_value_type
-                       dt
-                     else
-                       DataType.map(
-                         entries.child(0).data_type,
-                         entries.child(1).data_type,
-                         key_name: dt.map_key_name,
-                         value_name: dt.map_value_name,
-                         keys_sorted: dt.keys_sorted?
-                       )
-                     end
+            validate_offsets(offsets_buf.as_ptr(Int32), len, entries.length)
+            out_dt = with_child_types(dt, entries.children.map(&.data_type))
             MapArray.new(offsets_buf, entries, len, validity, 0, out_dt)
           rescue ex
             entries_raw.try(&.release)
@@ -1848,63 +1965,26 @@ module Arrow
           end
         when .struct?
           raise SchemaError.new("Arrow Struct requires at least 1 buffer, got #{n_buffers}") unless n_buffers >= 1
-          fields = dt.struct_fields
-          raise SchemaError.new("Arrow Struct children (#{n_children}) != type fields (#{fields.size})") unless n_children == fields.size
-          raise SchemaError.new("Arrow Struct has null children pointer") if n_children > 0 && c_array.value.children.null?
-          names = Array(String).new(n_children) { |i| fields[i][0] }
-          children = Array(ColumnArray).new(n_children)
-          child_wires = wire.try(&.children)
-          begin
-            n_children.times do |i|
-              child_ptr = c_array.value.children[i]
-              raise SchemaError.new("Arrow Struct child #{i} is null") if child_ptr.null?
-              cw = child_wires && i < child_wires.size ? child_wires[i] : nil
-              child = import_array_with_wire(child_ptr, fields[i][1], cw, pool)
-              if offset > 0
-                if child.length.to_i64 < offset.to_i64 + len.to_i64
-                  child.release
-                  raise SchemaError.new(
-                    "Arrow Struct child #{i} length (#{child.length}) < offset + length (#{offset.to_i64 + len.to_i64})"
-                  )
-                end
-                begin
-                  children << child.slice(offset, len)
-                ensure
-                  child.release
-                end
-              else
-                children << child
-              end
+          Handles.collect do |handles|
+            children = (types || [] of DataType).map_with_index do |type, i|
+              handles.add(import_child(c_array, i, type, wire.try(&.children), source, offset.to_i64, len.to_i64)).as(ColumnArray)
             end
-            changed = false
-            out_fields = Array({String, DataType}).new(n_children) do |i|
-              changed = true if children[i].data_type != fields[i][1]
-              {names[i], children[i].data_type}
-            end
-            out_dt = changed ? DataType.struct_type(out_fields) : dt
-            StructArray.new(names, children, len, validity, out_dt)
-          rescue ex
-            children.each(&.release)
-            raise ex
+            StructArray.new(dt.child_names || [] of String, children, len, validity, with_child_types(dt, children.map(&.data_type)))
           end
         when .dictionary?
           raise SchemaError.new("Arrow Dictionary requires at least 2 buffers, got #{n_buffers}") unless n_buffers >= 2
           raise SchemaError.new("Arrow Dictionary array missing dictionary pointer") if c_array.value.dictionary.null?
           raise SchemaError.new("Arrow Dictionary missing keys buffer") if len > 0 && bufs[1].null?
-          keys = import_dictionary_keys(dt.dict_index_type, bufs[1], offset, len, validity, pool)
-          dict_values : ColumnArray? = nil
+          dict_wire = wire.try(&.dictionary)
+          dict_values = import_array_with_wire(c_array.value.dictionary, dt.dict_value_type, dict_wire, source)
+          keys : Int32Array? = nil
           begin
-            dict_wire = wire.try(&.dictionary)
-            dict_values = import_array_with_wire(c_array.value.dictionary, dt.dict_value_type, dict_wire, pool)
-            norm_dt = if dt.dict_index_type.kind.int32? && dict_values.data_type == dt.dict_value_type
-                        dt
-                      else
-                        DataType.new(TypeKind::Dictionary, child_types: [DataType.int32, dict_values.data_type], keys_sorted: dt.keys_sorted?)
-                      end
+            keys = import_dictionary_keys(dt.dict_index_type, bufs[1], offset, len, dict_values.length, validity, source)
+            norm_dt = with_child_types(dt, [DataType.int32, dict_values.data_type])
             DictionaryArray.new(keys, dict_values, validity, norm_dt)
           rescue ex
-            dict_values.try(&.release)
-            keys.release
+            keys.try(&.release)
+            dict_values.release
             raise ex
           end
         else
@@ -1916,79 +1996,70 @@ module Arrow
       end
     end
 
+    # Returns the `len + 1` list or map offsets starting at `offset`, narrowing 64-bit ones.
+    private def import_offsets(src : Void*, offset : Int32, len : Int32, large : Bool, source : ImportSource) : AlignedBuffer
+      bytes = (len.to_i64 + 1) * sizeof(Int32)
+      # An empty array may have no offsets at all, or a pointer to a buffer without any.
+      return AlignedBuffer.allocate(bytes, pool: source.pool, zero: true) if len == 0
+      return source.buffer((src.as(Pointer(Int32)) + offset).as(Pointer(UInt8)), bytes, sizeof(Int32)) unless large
+
+      buf = AlignedBuffer.allocate(bytes, pool: source.pool, zero: false)
+      wide = src.as(Pointer(Int64)) + offset
+      dst = buf.as_ptr(Int32)
+      (len.to_i64 + 1).times do |i|
+        # Out-of-range values become -1, which `validate_offsets` rejects.
+        dst[i] = 0 <= wide[i] <= Int32::MAX ? wide[i].to_i32! : -1
+      end
+      buf
+    end
+
+    # Raises unless offsets start at or above 0, never decrease, and end within the child.
+    private def validate_offsets(offsets : Pointer(Int32), len : Int32, child_length : Int32) : Nil
+      decreasing = false
+      i = 0
+      while i < len
+        decreasing |= offsets[i] > offsets[i + 1]
+        i += 1
+      end
+      if decreasing || offsets[0] < 0 || offsets[len] > child_length
+        raise SchemaError.new("Invalid Arrow List offsets (first #{offsets[0]}, last #{offsets[len]}, child length #{child_length})")
+      end
+    end
+
+    # Raises for a non-null row whose key is not below `dictionary_size`. Keys under null
+    # rows may hold anything, so become 0 unless they are in range.
     private def import_dictionary_keys(
       idx_dt : DataType,
       raw_ptr : Void*,
       offset : Int32,
       len : Int32,
+      dictionary_size : Int32,
       validity : ValidityBitmap?,
-      pool : MemoryPool,
+      source : ImportSource,
     ) : Int32Array
-      if idx_dt.kind.int32?
-        return import_primitive(Int32, DataType.int32, raw_ptr, offset, len, nil, pool)
+      # `UInt32` keys below the size of a dictionary look the same as `Int32`. Narrower and
+      # wider ones have to be converted, since arrays keep their keys as `Int32`.
+      if idx_dt.kind.int32? || idx_dt.kind.uint32?
+        keys = raw_ptr.as(Pointer(Int32)) + offset
+        if keys_in_range?(keys, len, dictionary_size)
+          buf = source.buffer(keys.as(Pointer(UInt8)), len.to_i64 * sizeof(Int32), sizeof(Int32))
+          return Int32Array.new(buf, len, nil, DataType.int32)
+        end
       end
 
-      byte_len = len.to_i64 * sizeof(Int32).to_i64
-      buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+      buf = AlignedBuffer.allocate(len.to_i64 * sizeof(Int32), pool: source.pool, zero: false)
       begin
         dst = buf.as_ptr(Int32)
-        if len > 0
+        {% begin %}
           case idx_dt.kind
-          when .int8?
-            src = raw_ptr.as(Pointer(Int8)) + offset
-            len.times { |i| dst[i] = src[i].to_i32 }
-          when .uint8?
-            src = raw_ptr.as(Pointer(UInt8)) + offset
-            len.times { |i| dst[i] = src[i].to_i32 }
-          when .int16?
-            src = raw_ptr.as(Pointer(Int16)) + offset
-            len.times { |i| dst[i] = src[i].to_i32 }
-          when .uint16?
-            src = raw_ptr.as(Pointer(UInt16)) + offset
-            len.times { |i| dst[i] = src[i].to_i32 }
-          when .uint32?
-            src = raw_ptr.as(Pointer(UInt32)) + offset
-            len.times do |i|
-              if validity && validity.null?(i)
-                dst[i] = 0_i32
-              else
-                v = src[i]
-                if v > Int32::MAX.to_u32
-                  raise CastError.new("Dictionary UInt32 key #{v} at index #{i} exceeds Int32::MAX")
-                end
-                dst[i] = v.to_i32
-              end
-            end
-          when .int64?
-            src = raw_ptr.as(Pointer(Int64)) + offset
-            len.times do |i|
-              if validity && validity.null?(i)
-                dst[i] = 0_i32
-              else
-                v = src[i]
-                if v < Int32::MIN || v > Int32::MAX
-                  raise CastError.new("Dictionary Int64 key #{v} at index #{i} out of Int32 range")
-                end
-                dst[i] = v.to_i32
-              end
-            end
-          when .uint64?
-            src = raw_ptr.as(Pointer(UInt64)) + offset
-            len.times do |i|
-              if validity && validity.null?(i)
-                dst[i] = 0_i32
-              else
-                v = src[i]
-                if v > Int32::MAX.to_u64
-                  raise CastError.new("Dictionary UInt64 key #{v} at index #{i} exceeds Int32::MAX")
-                end
-                dst[i] = v.to_i32
-              end
-            end
+          {% for type in %w(Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64) %}
+          when .{{ type.downcase.id }}?
+            narrow_keys(raw_ptr.as(Pointer({{ type.id }})) + offset, dst, len, dictionary_size, validity)
+          {% end %}
           else
             raise SchemaError.new("Unsupported Arrow Dictionary index type #{idx_dt}")
           end
-        end
+        {% end %}
         Int32Array.new(buf, len, nil, DataType.int32)
       rescue ex
         buf.release
@@ -1996,48 +2067,53 @@ module Arrow
       end
     end
 
-    private def export_map_entries_schema(dt : DataType) : ArrowCABI::ArrowSchema
-      fmt_ptr = Pointer(UInt8).null
-      name_ptr = Pointer(UInt8).null
-      child_structs = Pointer(ArrowCABI::ArrowSchema).null
-      child_ptrs = Pointer(ArrowCABI::ArrowSchema*).null
-      exported_children = 0
-
-      pin_id = begin
-        fmt_ptr = dup_cstr("+s")
-        name_ptr = dup_cstr("entries")
-        child_structs = alloc_c_array(ArrowCABI::ArrowSchema, 2)
-        child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowSchema), 2)
-        child_structs[0] = export_field(Field.new(dt.map_key_name, dt.map_key_type, nullable: false))
-        child_ptrs[0] = child_structs
-        exported_children = 1
-        child_structs[1] = export_field(Field.new(dt.map_value_name, dt.map_value_type, nullable: true))
-        child_ptrs[1] = child_structs + 1
-        exported_children = 2
-        register_schema_pin(SchemaExportPin.new(fmt_ptr, name_ptr, Pointer(UInt8).null, child_ptrs, child_structs, 2))
-      rescue ex
-        exported_children.times { |i| release_schema(child_structs + i) }
-        AlignedLibC.free(fmt_ptr.as(Void*)) unless fmt_ptr.null?
-        AlignedLibC.free(name_ptr.as(Void*)) unless name_ptr.null?
-        AlignedLibC.free(child_ptrs.as(Void*)) unless child_ptrs.null?
-        AlignedLibC.free(child_structs.as(Void*)) unless child_structs.null?
-        raise ex
-      end
-
-      s = ArrowCABI::ArrowSchema.new
-      s.format = fmt_ptr.as(LibC::Char*)
-      s.name = name_ptr.as(LibC::Char*)
-      s.metadata = Pointer(LibC::Char).null
-      s.flags = 0_i64 # Map entries struct is non-nullable per Arrow spec
-      s.n_children = 2_i64
-      s.children = child_ptrs
-      s.dictionary = Pointer(ArrowCABI::ArrowSchema).null
-      s.release = ->(ptr : ArrowCABI::ArrowSchema*) { CDataInterface.release_schema_cb(ptr) }
-      s.private_data = Pointer(Void).new(pin_id)
-      s
+    private def keys_in_range?(keys : Pointer(T), len : Int32, dictionary_size : Int32) : Bool forall T
+      return true if len == 0
+      {% begin %}
+        # Negative keys turn into more than `T::MAX`.
+        {% unsigned = T.name.starts_with?("U") ? T : "U#{T.name}".id %}
+        bits = keys.as(Pointer({{ unsigned }}))
+        highest = {{ unsigned }}.zero
+        i = 0_i64
+        while i < len
+          highest = bits[i] > highest ? bits[i] : highest
+          i &+= 1
+        end
+        highest <= T::MAX && highest < dictionary_size
+      {% end %}
     end
 
-    private def export_batch_array(batch : RecordBatch, pool : MemoryPool = MemoryPool.default) : ArrowCABI::ArrowArray
+    private def narrow_keys(
+      keys : Pointer(T),
+      dst : Pointer(Int32),
+      len : Int32,
+      dictionary_size : Int32,
+      validity : ValidityBitmap?,
+    ) : Nil forall T
+      if keys_in_range?(keys, len, dictionary_size)
+        i = 0_i64
+        while i < len
+          dst[i] = keys[i].to_i32!
+          i &+= 1
+        end
+        return
+      end
+
+      len.times do |i|
+        key = keys[i]
+        if 0 <= key < dictionary_size
+          dst[i] = key.to_i32!
+        elsif validity && validity.null?(i)
+          dst[i] = 0
+        elsif !(Int32::MIN <= key <= Int32::MAX)
+          raise CastError.new("Arrow Dictionary #{T} key #{key} at index #{i} does not fit Int32")
+        else
+          raise SchemaError.new("Arrow Dictionary key #{key} at index #{i} out of bounds for dictionary size #{dictionary_size}")
+        end
+      end
+    end
+
+    private def export_batch_array(batch : RecordBatch, pool : MemoryPool, strings : StringLayout) : ArrowCABI::ArrowArray
       n = batch.column_count
       child_structs = Pointer(ArrowCABI::ArrowArray).null
       child_ptrs = Pointer(ArrowCABI::ArrowArray*).null
@@ -2048,7 +2124,7 @@ module Arrow
         child_structs = alloc_c_array(ArrowCABI::ArrowArray, n)
         child_ptrs = alloc_c_array(Pointer(ArrowCABI::ArrowArray), n)
         n.times do |i|
-          child_structs[i] = export_array(batch[i], pool)
+          child_structs[i] = export_array(batch[i], pool, strings: strings)
           child_ptrs[i] = child_structs + i
           exported_children = i + 1
         end
@@ -2119,6 +2195,45 @@ module Arrow
         AlignedLibC.free(bufs.as(Void*)) unless bufs.null?
         raise ex
       end
+    ensure
+      Arrow.keep_alive(validity, values, repacked)
+    end
+
+    # Returns the keys of `array` as the index type its `DataType` declares.
+    # Null slots become 0. Raises `CastError` if a key does not fit.
+    private def cast_dictionary_keys(array : DictionaryArray) : AlignedBuffer
+      type = array.data_type.dict_index_type
+      width = type.primitive_byte_width || raise TypeError.new("Invalid dictionary index type #{type}")
+      buf = AlignedBuffer.allocate(array.length.to_i64 * width, pool: array.keys.values.pool, zero: true)
+      begin
+        case type.kind
+        when .int8?   then cast_keys(array, buf.as_ptr(Int8))
+        when .int16?  then cast_keys(array, buf.as_ptr(Int16))
+        when .int64?  then cast_keys(array, buf.as_ptr(Int64))
+        when .uint8?  then cast_keys(array, buf.as_ptr(UInt8))
+        when .uint16? then cast_keys(array, buf.as_ptr(UInt16))
+        when .uint32? then cast_keys(array, buf.as_ptr(UInt32))
+        when .uint64? then cast_keys(array, buf.as_ptr(UInt64))
+        else               raise TypeError.new("Invalid dictionary index type #{type}")
+        end
+        buf
+      rescue ex
+        buf.release
+        raise ex
+      end
+    ensure
+      Arrow.keep_alive(buf)
+    end
+
+    private def cast_keys(array : DictionaryArray, dst : Pointer(T)) : Nil forall T
+      array.length.times do |i|
+        next if array.null?(i)
+        key = array.keys.raw_value(i)
+        unless T::MIN <= key <= T::MAX
+          raise CastError.new("Dictionary key #{key} at row #{i} does not fit index type #{T}")
+        end
+        dst[i] = T.new!(key)
+      end
     end
 
     private def export_view_buffers(
@@ -2177,6 +2292,8 @@ module Arrow
         AlignedLibC.free(bufs.as(Void*)) unless bufs.null?
         raise ex
       end
+    ensure
+      Arrow.keep_alive(retained, repacked, sizes_buf)
     end
 
     private def export_offset_list_buffers(
@@ -2213,61 +2330,36 @@ module Arrow
         AlignedLibC.free(bufs.as(Void*)) unless bufs.null?
         raise ex
       end
+    ensure
+      Arrow.keep_alive(validity, offsets, repacked)
     end
 
     # Imports standard Arrow Utf8 ("u"), LargeUtf8 ("U"), Binary ("z"), or LargeBinary ("Z")
     # arrays into `Utf8ViewArray` or `BinaryViewArray`.
     private def import_offset_varbinary(
-      builder_type : B.class,
+      array_type : A.class,
       offset_type : O.class,
       bufs : Pointer(Void*),
       n_buffers : Int32,
       offset : Int32,
       len : Int32,
       validity : ValidityBitmap?,
-      pool : MemoryPool,
-    ) : ColumnArray forall B, O
+      source : ImportSource,
+    ) : ColumnArray forall A, O
       raise SchemaError.new("Arrow variable-width array requires at least 3 buffers, got #{n_buffers}") unless n_buffers >= 3
-      if len == 0
-        {% if B == Utf8ViewArrayBuilder %}
-          return Utf8ViewArray.new(AlignedBuffer.allocate(0_i64, pool: pool), [] of AlignedBuffer, 0, nil)
-        {% else %}
-          return BinaryViewArray.new(AlignedBuffer.allocate(0_i64, pool: pool), [] of AlignedBuffer, 0, nil)
-        {% end %}
-      end
+      return A.new(AlignedBuffer.allocate(0_i64, pool: source.pool), [] of AlignedBuffer, 0, nil) if len == 0
       raise SchemaError.new("Arrow variable-width array missing offsets buffer") if bufs[1].null?
 
-      off_ptr = bufs[1].as(Pointer(O)) + offset
-      data_ptr = bufs[2].as(Pointer(UInt8))
-      builder = B.new(len, pool: pool)
+      views = AlignedBuffer.allocate(len.to_i64 * sizeof(StringView), pool: source.pool, zero: false)
+      data = [] of AlignedBuffer
       begin
-        len.times do |i|
-          s = off_ptr[i].to_i64
-          e = off_ptr[i + 1].to_i64
-          if s < 0_i64 || e < s
-            raise SchemaError.new("Invalid Arrow string/binary offsets [#{s}, #{e}) at index #{i}")
-          end
-          if validity && validity.null?(i)
-            builder.append_null
-          else
-            slen_i64 = e - s
-            if slen_i64 > Int32::MAX
-              raise SchemaError.new("Arrow string/binary element length #{slen_i64} exceeds Int32::MAX at index #{i}")
-            end
-            slen = slen_i64.to_i32
-            if slen > 0
-              raise SchemaError.new("Arrow variable-width array missing data buffer for non-empty element") if data_ptr.null?
-              builder.append_bytes(Bytes.new(data_ptr + s, slen))
-            else
-              builder.append_bytes(Bytes.empty)
-            end
-          end
-        end
-        result = builder.finish
-        validity.try(&.release)
-        result
+        data = OffsetViews(O).new(
+          bufs[1].as(Pointer(O)) + offset, bufs[2].as(Pointer(UInt8)), len, validity, views.as_ptr(StringView)
+        ).build(source)
+        A.new(views, data, len, validity)
       rescue ex
-        builder.release
+        data.each(&.release)
+        views.release
         raise ex
       end
     end
@@ -2282,12 +2374,12 @@ module Arrow
       offset : Int32,
       len : Int32,
       validity : ValidityBitmap?,
-      pool : MemoryPool,
+      source : ImportSource,
     ) : A forall A, B
       label = A == Utf8ViewArray ? "StringView" : "BinaryView"
       raise SchemaError.new("Arrow #{label} requires at least 3 buffers, got #{n_buffers}") unless n_buffers >= 3
       if len == 0
-        return A.new(AlignedBuffer.allocate(0_i64, pool: pool), [] of AlignedBuffer, 0, nil)
+        return A.new(AlignedBuffer.allocate(0_i64, pool: source.pool), [] of AlignedBuffer, 0, nil)
       end
       raise SchemaError.new("Arrow #{label} missing views buffer") if bufs[1].null?
 
@@ -2307,59 +2399,32 @@ module Arrow
           end
         end
 
-        len.times do |i|
-          next if validity && validity.null?(i)
-          v = views_ptr[i]
-          if v.length < 0
-            raise SchemaError.new("Arrow #{label} view at index #{i} has negative length #{v.length}")
-          end
-          unless v.inline?
-            bidx = v.buffer_index
-            if bidx < 0 || bidx >= n_data_bufs
-              raise SchemaError.new("Arrow #{label} buffer_index #{bidx} out of bounds for #{n_data_bufs} data buffers")
-            end
-            if bufs[2 + bidx].null?
-              raise SchemaError.new("Arrow #{label} data buffer #{bidx} is null")
-            end
-            boff = v.buffer_offset
-            if boff < 0
-              raise SchemaError.new("Arrow #{label} view at index #{i} has negative buffer_offset #{boff}")
-            end
-            if boff.to_i64 + v.length.to_i64 > sizes_ptr[bidx]
-              raise SchemaError.new(
-                "Arrow #{label} slice [#{boff}, #{boff.to_i64 + v.length.to_i64}) exceeds buffer #{bidx} size #{sizes_ptr[bidx]}"
-              )
-            end
-          end
-        end
-
         views_bytes = len.to_i64 * sizeof(StringView).to_i64
-        views_buf = AlignedBuffer.allocate(views_bytes, pool: pool, zero: false)
-        copied_data = Array(AlignedBuffer).new(n_data_bufs)
+        views_buf = if validity
+                      # Null rows need empty views.
+                      AlignedBuffer.allocate(views_bytes, pool: source.pool, zero: false)
+                    else
+                      source.buffer(views_ptr.as(Pointer(UInt8)), views_bytes, alignof(StringView))
+                    end
+        data = Array(AlignedBuffer).new(n_data_bufs)
         begin
-          AlignedLibC.memcpy(views_buf.data_ptr.as(Void*), views_ptr.as(Void*), views_bytes.to_u64)
-          if validity
-            dst_views = views_buf.as_ptr(StringView)
-            len.times do |i|
-              dst_views[i] = StringView.new if validity.null?(i)
-            end
+          views = views_buf.as_ptr(StringView)
+          ViewCheck.copy_valid(views_ptr, views, len, validity) if validity
+          check = ViewCheck.new((bufs + 2).as(Pointer(Pointer(UInt8))), sizes_ptr, n_data_bufs)
+          if row = check.first_invalid(views, len)
+            raise SchemaError.new("Arrow #{label} view at index #{row} #{check.problem(views + row)}")
           end
           n_data_bufs.times do |b|
-            sz = sizes_ptr[b]
-            db = AlignedBuffer.allocate(sz, pool: pool, zero: false)
-            if sz > 0_i64
-              AlignedLibC.memcpy(db.data_ptr.as(Void*), bufs[2 + b], sz.to_u64)
-            end
-            copied_data << db
+            data << source.buffer(bufs[2 + b].as(Pointer(UInt8)), sizes_ptr[b], 1)
           end
-          A.new(views_buf, copied_data, len, validity)
+          A.new(views_buf, data, len, validity)
         rescue ex
-          copied_data.each(&.release)
+          data.each(&.release)
           views_buf.release
           raise ex
         end
       else
-        builder = B.new(len, pool: pool)
+        builder = B.new(len, pool: source.pool)
         begin
           len.times do |i|
             if validity && validity.null?(i)
@@ -2439,6 +2504,8 @@ module Arrow
           dst_words[full_words] = tail_word
         end
       end
+    ensure
+      Arrow.keep_alive(dst_buf)
     end
 
     private def repack_bitmap_to_zero_offset(bm : ValidityBitmap) : AlignedBuffer
@@ -2447,6 +2514,8 @@ module Arrow
       out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: bm.buffer.pool, zero: false)
       copy_bitmap_bits(bm.buffer.data_ptr, bm.bit_offset, len, out_buf)
       out_buf
+    ensure
+      Arrow.keep_alive(bm)
     end
 
     private def import_validity(
@@ -2483,29 +2552,12 @@ module Arrow
       offset : Int32,
       len : Int32,
       validity : ValidityBitmap?,
-      pool : MemoryPool,
+      source : ImportSource,
     ) : PrimitiveArray(T) forall T
       raise SchemaError.new("Arrow #{dt} requires at least 2 buffers, got #{n_buffers}") unless n_buffers >= 2
       raise SchemaError.new("Arrow #{dt} missing values buffer") if len > 0 && bufs[1].null?
-      import_primitive(type, dt, bufs[1], offset, len, validity, pool)
-    end
-
-    private def import_primitive(
-      type : T.class,
-      dt : DataType,
-      raw_ptr : Void*,
-      offset : Int32,
-      len : Int32,
-      validity : ValidityBitmap?,
-      pool : MemoryPool,
-    ) : PrimitiveArray(T) forall T
-      byte_len = len.to_i64 * sizeof(T)
-      buf = AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+      buf = source.buffer((bufs[1].as(Pointer(T)) + offset).as(Pointer(UInt8)), len.to_i64 * sizeof(T), alignof(T))
       begin
-        if byte_len > 0
-          src = (raw_ptr.as(Pointer(T)) + offset).as(Void*)
-          AlignedLibC.memcpy(buf.data_ptr.as(Void*), src, byte_len.to_u64)
-        end
         PrimitiveArray(T).new(buf, len, validity, dt)
       rescue ex
         buf.release
@@ -2514,6 +2566,7 @@ module Arrow
     end
 
     private def make_c_stream(pin_id : UInt64) : ArrowCABI::ArrowArrayStream
+      ForeignCalls.start
       s = ArrowCABI::ArrowArrayStream.new
       s.get_schema = ->(st : ArrowCABI::ArrowArrayStream*, out_s : ArrowCABI::ArrowSchema*) {
         CDataInterface.stream_get_schema_cb(st, out_s)
@@ -2540,18 +2593,21 @@ module Arrow
 
     private def register_array_pin(pin : ArrayExportPin) : UInt64
       id = @@next_pin_id.add(1_u64)
+      drain_deferred_releases
       @@pin_mutex.synchronize { @@array_pins[id] = pin }
       id
     end
 
     private def register_schema_pin(pin : SchemaExportPin) : UInt64
       id = @@next_pin_id.add(1_u64)
+      drain_deferred_releases
       @@pin_mutex.synchronize { @@schema_pins[id] = pin }
       id
     end
 
     private def register_stream_pin(pin : StreamExportPin) : UInt64
       id = @@next_pin_id.add(1_u64)
+      drain_deferred_releases
       @@pin_mutex.synchronize { @@stream_pins[id] = pin }
       id
     end
